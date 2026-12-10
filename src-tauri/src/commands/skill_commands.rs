@@ -12,8 +12,12 @@ pub struct LibrarySkillDto {
     pub name: String,
     pub content: String,
     pub distributed_global: bool,
+    /// 已分發到全域，但有副本缺漏、無法讀取或與正本位元組不同。
+    pub stale_global: bool,
     /// 目前已分發到的專案路徑（`<repo>/.codex,.claude/skills/<slug>` 任一存在）。
     pub distributed_projects: Vec<String>,
+    /// 需更新副本的專案路徑，為 `distributed_projects` 的子集。
+    pub stale_projects: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -38,17 +42,25 @@ pub async fn list_library_skills(state: State<'_, AppState>) -> Result<Vec<Libra
     Ok(skill_library::list_library_skills(Path::new(&vault_root))
         .into_iter()
         .map(|s| {
-            let distributed_projects = projects
-                .iter()
-                .filter(|p| skill_library::skill_in_project(Path::new(&p.path), &s.slug))
-                .map(|p| p.path.clone())
-                .collect();
+            let mut distributed_projects = Vec::new();
+            let mut stale_projects = Vec::new();
+            for p in &projects {
+                let state = skill_library::project_distribution(Path::new(&p.path), &s.slug, &s.content);
+                if state != skill_library::Distribution::Missing {
+                    distributed_projects.push(p.path.clone());
+                    if state == skill_library::Distribution::Stale {
+                        stale_projects.push(p.path.clone());
+                    }
+                }
+            }
             LibrarySkillDto {
                 slug: s.slug,
                 name: s.name,
                 content: s.content,
                 distributed_global: s.distributed_global,
+                stale_global: s.stale_global,
                 distributed_projects,
+                stale_projects,
             }
         })
         .collect())

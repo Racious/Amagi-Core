@@ -9,6 +9,8 @@ pub struct LibrarySkill {
     pub content: String,
     /// 是否已分發到全域（~/.codex/skills 或 ~/.claude/skills 任一存在）。
     pub distributed_global: bool,
+    /// 已分發到全域，但有副本缺漏、無法讀取或與正本位元組不同。
+    pub stale_global: bool,
 }
 
 /// 可收編進 vault 的候選技能（散落各處、vault `_skills/` 尚無者）。
@@ -117,18 +119,58 @@ fn collect_skills(dir: &Path) -> Vec<(String, String)> {
 pub fn list_library_skills(vault_root: &Path) -> Vec<LibrarySkill> {
     let codex = crate::utils::fs_utils::global_codex_skills_dir();
     let claude = crate::utils::fs_utils::global_claude_skills_dir();
-    let in_global = |slug: &str| {
-        let hit = |d: &Option<PathBuf>| d.as_ref()
-            .map(|p| p.join(slug).join("SKILL.md").is_file())
-            .unwrap_or(false);
-        hit(&codex) || hit(&claude)
-    };
+    list_with_globals(vault_root, [codex.as_deref(), claude.as_deref()])
+}
+
+/// 同一目標的 Codex 與 Claude 技能副本相對於正本的狀態。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Distribution {
+    /// 兩處都沒有副本。
+    Missing,
+    /// 兩份副本皆與正本逐位元組相同。
+    Current,
+    /// 已分發，但有副本缺漏、無法讀取或與正本不同。
+    Stale,
+}
+
+fn distribution(bases: [Option<&Path>; 2], slug: &str, content: &str) -> Distribution {
+    let mut matching = 0;
+    for base in bases.into_iter().flatten() {
+        match std::fs::read(base.join(slug).join("SKILL.md")) {
+            Ok(bytes) if bytes == content.as_bytes() => matching += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // 包含目錄與權限錯誤，不能因此中斷整份清單。
+            _ => return Distribution::Stale,
+        }
+    }
+    match matching {
+        0 => Distribution::Missing,
+        2 => Distribution::Current,
+        _ => Distribution::Stale,
+    }
+}
+
+/// 比對專案的兩份技能副本與正本內容，非法 slug 一律回傳 Missing。
+pub fn project_distribution(repo: &Path, slug: &str, content: &str) -> Distribution {
+    if !is_valid_skill_slug(slug) {
+        return Distribution::Missing;
+    }
+    let codex = repo.join(".codex/skills");
+    let claude = repo.join(".claude/skills");
+    distribution([Some(&codex), Some(&claude)], slug, content)
+}
+
+fn list_with_globals(vault_root: &Path, bases: [Option<&Path>; 2]) -> Vec<LibrarySkill> {
     collect_skills(&vault_root.join("_skills"))
         .into_iter()
         .map(|(slug, content)| {
             let name = parse_name(&content).unwrap_or_else(|| slug.clone());
-            let distributed_global = in_global(&slug);
-            LibrarySkill { slug, name, content, distributed_global }
+            let state = distribution(bases, &slug, &content);
+            LibrarySkill {
+                slug, name, content,
+                distributed_global: state != Distribution::Missing,
+                stale_global: state == Distribution::Stale,
+            }
         })
         .collect()
 }
@@ -193,16 +235,6 @@ pub fn distribute_selective(
     res.skill_count = seen_skills.len();
     res.repo_count = seen_targets.len(); // 此處語意為「目標數」（全域算一個）
     Ok(res)
-}
-
-/// 某技能是否已分發到指定專案目錄（`<repo>/.codex/skills/<slug>/SKILL.md`
-/// 或 `.claude` 任一存在）。供前端呈現「此技能目前分發到哪些專案」。
-pub fn skill_in_project(repo: &Path, slug: &str) -> bool {
-    if !is_valid_skill_slug(slug) {
-        return false;
-    }
-    repo.join(".codex").join("skills").join(slug).join("SKILL.md").is_file()
-        || repo.join(".claude").join("skills").join(slug).join("SKILL.md").is_file()
 }
 
 /// 選擇性移除分發：把指定的「技能 → 目標」配對從目標的 skills 目錄移除。
@@ -287,9 +319,9 @@ pub fn undistribute_selective(
 /// 候選條件：目錄式 `<slug>/SKILL.md`、slug 合法、vault `_skills/` 尚未收錄。
 /// 多來源中同 slug 只列一次（去重，取先遇到者）。
 pub fn scan_adoptable(sources: &[PathBuf], vault_root: &Path) -> Vec<AdoptableSkill> {
-    let existing: std::collections::HashSet<String> = list_library_skills(vault_root)
+    let existing: std::collections::HashSet<String> = collect_skills(&vault_root.join("_skills"))
         .into_iter()
-        .map(|s| s.slug)
+        .map(|(slug, _)| slug)
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -343,9 +375,9 @@ pub fn scan_adoptable(sources: &[PathBuf], vault_root: &Path) -> Vec<AdoptableSk
 pub fn adopt_skills(vault_root: &Path, items: &[(String, PathBuf)]) -> Result<AdoptResult, AppError> {
     let skills_root = vault_root.join("_skills");
     // existing 涵蓋目錄式與舊扁平式（collect_skills），防在 `<slug>.md` 旁再建 `<slug>/` 並存正本（D-低）。
-    let existing: std::collections::HashSet<String> = list_library_skills(vault_root)
+    let existing: std::collections::HashSet<String> = collect_skills(&vault_root.join("_skills"))
         .into_iter()
-        .map(|s| s.slug)
+        .map(|(slug, _)| slug)
         .collect();
     let mut res = AdoptResult::default();
     for (slug, source) in items {
@@ -441,6 +473,128 @@ fn copy_dir_recursive(from: &Path, to: &Path, canon_root: &Path) -> Result<(), A
 mod tests {
     use super::*;
 
+    struct Fixture {
+        root: PathBuf,
+        copies: [PathBuf; 2],
+    }
+
+    impl Fixture {
+        fn new(flat: bool) -> Self {
+            let root = std::env::temp_dir().join(format!("amagi-stale-{}", uuid::Uuid::new_v4()));
+            let source = root.join(if flat { "_skills/demo.md" } else { "_skills/demo/SKILL.md" });
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(source, SOURCE).unwrap();
+            let copies = ["codex", "claude"].map(|dir| {
+                let file = root.join(dir).join("demo/SKILL.md");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                file
+            });
+            Self { root, copies }
+        }
+
+        fn check(&self, distributed: bool, stale: bool) {
+            let a = self.root.join("codex");
+            let b = self.root.join("claude");
+            let skills = list_with_globals(&self.root, [Some(&a), Some(&b)]);
+            assert_eq!(skills.len(), 1);
+            assert_eq!(skills[0].distributed_global, distributed);
+            assert_eq!(skills[0].stale_global, stale);
+        }
+
+        fn write_both(&self, content: &str) {
+            for file in &self.copies {
+                std::fs::write(file, content).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const SOURCE: &str = "技能\r\n";
+
+    #[test]
+    fn b1_missing() {
+        Fixture::new(false).check(false, false);
+    }
+
+    #[test]
+    fn b2_current() {
+        let f = Fixture::new(false);
+        f.write_both(SOURCE);
+        f.check(true, false);
+    }
+
+    #[test]
+    fn b3_changed_copy() {
+        let f = Fixture::new(false);
+        f.write_both(SOURCE);
+        std::fs::write(&f.copies[1], [0xff]).unwrap();
+        f.check(true, true);
+    }
+
+    #[test]
+    fn b4_missing_peer() {
+        let f = Fixture::new(false);
+        std::fs::write(&f.copies[1], SOURCE).unwrap();
+        f.check(true, true);
+    }
+
+    #[test]
+    fn b5_line_endings() {
+        let f = Fixture::new(false);
+        f.write_both("技能\n");
+        f.check(true, true);
+    }
+
+    #[test]
+    fn b6_rewrite() {
+        let f = Fixture::new(false);
+        std::fs::write(&f.copies[0], "old").unwrap();
+        f.check(true, true);
+        distribute_selective(
+            &f.root, &[("demo".into(), "global".into())],
+            &f.root.join("codex"), &f.root.join("claude"),
+        ).unwrap();
+        f.check(true, false);
+        for file in &f.copies {
+            assert_eq!(std::fs::read(file).unwrap(), SOURCE.as_bytes());
+        }
+    }
+
+    #[test]
+    fn b7_directory_copy() {
+        let f = Fixture::new(false);
+        std::fs::write(&f.copies[0], SOURCE).unwrap();
+        std::fs::create_dir(&f.copies[1]).unwrap();
+        f.check(true, true);
+    }
+
+    #[test]
+    fn b8_independent_projects() {
+        let f = Fixture::new(false);
+        for (name, expected) in [("old", Distribution::Stale), ("new", Distribution::Current)] {
+            let repo = f.root.join(name);
+            for agent in [".codex", ".claude"] {
+                let file = repo.join(agent).join("skills/demo/SKILL.md");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let changed = name == "old" && agent == ".codex";
+                std::fs::write(file, if changed { "old" } else { SOURCE }).unwrap();
+            }
+            assert_eq!(project_distribution(&repo, "demo", SOURCE), expected);
+        }
+    }
+
+    #[test]
+    fn b9_flat_source() {
+        let f = Fixture::new(true);
+        f.write_both(SOURCE);
+        f.check(true, false);
+    }
+
     #[test]
     fn test_list_library_skills() {
         let root = std::env::temp_dir().join(format!("amagi-skilllib-{}", uuid::Uuid::new_v4()));
@@ -453,7 +607,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = list_library_skills(&root);
+        let listed = list_with_globals(&root, [None, None]);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "提交流程");
         assert_eq!(listed[0].slug, "commit-flow");
@@ -473,7 +627,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = list_library_skills(&root);
+        let listed = list_with_globals(&root, [None, None]);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "舊技能");
         assert_eq!(listed[0].slug, "legacy");
@@ -737,22 +891,25 @@ mod tests {
     }
 
     #[test]
-    fn test_skill_in_project() {
-        let root = std::env::temp_dir().join(format!("amagi-inproj-{}", uuid::Uuid::new_v4()));
-        let repo = root.join("repoA");
-        // codex 有 alpha、claude 有 beta、無 gamma
-        std::fs::create_dir_all(repo.join(".codex/skills/alpha")).unwrap();
-        std::fs::write(repo.join(".codex/skills/alpha/SKILL.md"), "x").unwrap();
-        std::fs::create_dir_all(repo.join(".claude/skills/beta")).unwrap();
-        std::fs::write(repo.join(".claude/skills/beta/SKILL.md"), "x").unwrap();
+    fn project_distribution_states_and_slug_guard() {
+        let f = Fixture::new(false);
+        let repo = f.root.join("repo");
+        for (agent, slug) in [(".codex", "alpha"), (".claude", "beta")] {
+            let base = repo.join(agent);
+            let copy = base.join("skills").join(slug);
+            std::fs::create_dir_all(&copy).unwrap();
+            std::fs::write(copy.join("SKILL.md"), SOURCE).unwrap();
 
-        assert!(skill_in_project(&repo, "alpha"), "codex 有 → true");
-        assert!(skill_in_project(&repo, "beta"), "claude 有 → true");
-        assert!(!skill_in_project(&repo, "gamma"), "都沒有 → false");
-        // 非法 slug 一律 false（不碰路徑）
-        assert!(!skill_in_project(&repo, "../escape"));
+            // 讓非法 slug 對應到兩份相符的檔案，避免因缺檔而誤判防護有效。
+            let outside = base.join("escape");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("SKILL.md"), SOURCE).unwrap();
+        }
 
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(project_distribution(&repo, "alpha", SOURCE), Distribution::Stale);
+        assert_eq!(project_distribution(&repo, "beta", SOURCE), Distribution::Stale);
+        assert_eq!(project_distribution(&repo, "gamma", SOURCE), Distribution::Missing);
+        assert_eq!(project_distribution(&repo, "../escape", SOURCE), Distribution::Missing);
     }
 
     #[test]

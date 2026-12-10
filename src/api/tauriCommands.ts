@@ -312,8 +312,12 @@ export interface LibrarySkill {
   content: string
   /** 是否已分發到全域（~/.codex/skills 或 ~/.claude/skills）。 */
   distributedGlobal: boolean
+  /** 已分發到全域，但有副本缺漏、無法讀取或與正本位元組不同。 */
+  staleGlobal: boolean
   /** 目前已分發到的專案路徑（<repo>/.codex,.claude/skills/<slug> 任一存在）。 */
   distributedProjects: string[]
+  /** 需更新副本的專案路徑，為 distributedProjects 的子集。 */
+  staleProjects: string[]
 }
 
 export interface UndistributeResult {

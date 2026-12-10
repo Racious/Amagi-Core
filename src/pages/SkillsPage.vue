@@ -39,7 +39,7 @@
             <span class="skill-name text-sm font-bold text-fg truncate">{{ s.name }}</span>
             <span class="text-xs text-muted truncate flex-1">{{ summary(s.content) }}</span>
             <span class="pill shrink-0" :class="s.distributedGlobal ? 'tone-accent' : 'tone-muted'">
-              {{ s.distributedGlobal ? '全域' : '未分發' }}
+              {{ s.staleGlobal ? '全域 · 需更新' : s.distributedGlobal ? '全域' : '未分發' }}
             </span>
             <span class="text-muted shrink-0" aria-hidden="true">›</span>
           </button>
@@ -74,7 +74,7 @@
       <template v-else>
         <!-- 目標透鏡 + 技能搜尋 -->
         <div class="flex gap-2 mb-2">
-          <select v-model="lens" class="input" style="width: auto; max-width: 50%;">
+          <select v-model="lens" :disabled="busy || showUpdate" class="input" style="width: auto; max-width: 50%;">
             <option value="global">全域（所有專案）</option>
             <option v-for="p in projects" :key="p.path" :value="p.path" :disabled="!p.pathExists">
               {{ p.name }}{{ p.pathExists ? '' : '（目錄不存在）' }}
@@ -98,9 +98,10 @@
               <span class="text-sm font-bold text-fg truncate">{{ s.name }}</span>
               <span class="text-xs text-muted truncate">已分發：{{ whereSummary(s) }}</span>
             </button>
+            <span v-if="needsUpdate(s)" class="pill tone-accent shrink-0">需更新</span>
             <span v-if="coveredByGlobal(s)" class="pill tone-accent shrink-0"
                   title="此技能已全域分發，所有專案皆可用；要移除請切到「全域」視角">全域</span>
-            <button v-else type="button" class="switch shrink-0" :class="{ on: rowOn(s) }"
+            <button v-else type="button" :disabled="busy || showUpdate" class="switch shrink-0" :class="{ on: rowOn(s) }"
                     :aria-pressed="rowOn(s) ? 'true' : 'false'"
                     :aria-label="(rowOn(s) ? '取消分發 ' : '分發 ') + s.name"
                     @click="toggleLens(s)">
@@ -120,7 +121,7 @@
             </button>
             <span v-if="coveredByGlobal(s)" class="pill tone-accent shrink-0"
                   title="此技能已全域分發，所有專案皆可用；要移除請切到「全域」視角">全域</span>
-            <button v-else type="button" class="switch shrink-0" :class="{ on: rowOn(s) }"
+            <button v-else type="button" :disabled="busy || showUpdate" class="switch shrink-0" :class="{ on: rowOn(s) }"
                     :aria-pressed="rowOn(s) ? 'true' : 'false'"
                     :aria-label="(rowOn(s) ? '取消分發 ' : '分發 ') + s.name"
                     @click="toggleLens(s)">
@@ -135,6 +136,10 @@
                 :disabled="busy || pendingCount === 0"
                 @click="openDiff">
           {{ busy ? '套用中…' : (pendingCount > 0 ? `套用變更（${pendingCount}）` : '無待套用變更') }}
+        </button>
+        <button v-if="staleSkills.length" class="btn btn-ghost btn-sm"
+                :disabled="busy || pendingCount > 0" @click="showUpdate = true">
+          更新過期技能（{{ staleSkills.length }}）
         </button>
         <span v-if="distMsg" class="text-xs" style="color: var(--c-accent);">{{ distMsg }}</span>
       </div>
@@ -151,6 +156,27 @@
             {{ g.name }} <code class="text-muted break-all">{{ g.path }}</code>
           </span>
           <button class="btn btn-ghost btn-sm shrink-0" :disabled="busy" @click="removeGhost(g)">移除記錄</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="showUpdate" class="modal-overlay" @click.self="showUpdate = false">
+      <div class="card modal-card p-0" role="dialog" aria-modal="true" aria-label="確認更新過期技能">
+        <div class="modal-head">
+          <span class="text-sm font-bold text-fg flex-1">確認更新過期技能</span>
+        </div>
+        <div class="modal-body">
+          <p class="text-sm break-all mb-2">目標：{{ lensLabel }} {{ lensIsProject ? lens : '' }}</p>
+          <p class="text-xs text-muted mb-3">將以 vault 正本覆寫 Codex 與 Claude 的 SKILL.md，補齊缺少的副本。此清單包含搜尋篩選外的技能。</p>
+          <div v-for="s in staleSkills" :key="s.slug" class="diff-line">
+            <span class="text-fg">{{ s.name }}</span>
+            <span class="text-muted">{{ s.slug }}</span>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-primary btn-sm" :disabled="busy || pendingCount > 0 || !staleSkills.length"
+                  @click="confirmUpdate">確認更新</button>
+          <button class="btn btn-ghost btn-sm" @click="showUpdate = false">取消</button>
         </div>
       </div>
     </div>
@@ -198,7 +224,7 @@
         <div class="modal-head">
           <span class="text-sm font-bold text-fg flex-1 truncate">{{ detail.name }}</span>
           <span class="pill shrink-0" :class="detail.distributedGlobal ? 'tone-accent' : 'tone-muted'">
-            {{ detail.distributedGlobal ? '全域已分發' : '未分發' }}
+            {{ detail.staleGlobal ? '全域 · 需更新' : detail.distributedGlobal ? '全域已分發' : '未分發' }}
           </span>
           <button class="btn btn-ghost btn-sm shrink-0" aria-label="關閉" @click="detail = null">✕</button>
         </div>
@@ -308,6 +334,15 @@ function coveredByGlobal(s: LibrarySkill): boolean {
   return lensIsProject.value && s.distributedGlobal
 }
 
+function needsUpdate(s: LibrarySkill): boolean {
+  return lensIsProject.value
+    ? !coveredByGlobal(s) && s.staleProjects.includes(lens.value)
+    : s.staleGlobal
+}
+
+const staleSkills = computed(() => library.value.filter(needsUpdate))
+const showUpdate = ref(false)
+
 // 開關顯示狀態（涵蓋者恆為開；其餘看 desired）
 function rowOn(s: LibrarySkill): boolean {
   if (coveredByGlobal(s)) return true
@@ -405,6 +440,30 @@ onMounted(async () => {
 function openDiff() {
   if (pendingCount.value === 0) return
   showDiff.value = true
+}
+
+async function confirmUpdate() {
+  if (busy.value || pendingCount.value || !staleSkills.value.length) return
+  const selections = staleSkills.value.map(s => ({ skillSlug: s.slug, target: lens.value }))
+  showUpdate.value = false
+  busy.value = true
+  distMsg.value = '更新中…'
+  const notes: string[] = []
+  try {
+    const r = await api.distributeSkillsSelective(selections)
+    notes.push(`已更新 ${r.skillCount} 個技能，寫入 ${r.writtenCount} 個檔案。`)
+    if (r.invalidTargets?.length) notes.push(`目標不存在，已跳過：${r.invalidTargets.join('、')}`)
+  } catch (e: any) {
+    notes.push(`更新失敗，部分副本可能已寫入：${e?.message ?? e}`)
+  } finally {
+    try {
+      await load()
+    } catch (e: any) {
+      notes.push(`重新載入失敗：${e?.message ?? e}`)
+    }
+    distMsg.value = notes.join('　')
+    busy.value = false
+  }
 }
 
 async function confirmApply() {
