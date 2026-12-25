@@ -139,15 +139,14 @@
     <div class="card p-5 mb-4">
       <div class="font-semibold text-sm mb-3 text-fg">軟體更新</div>
       <div class="flex items-center gap-3 flex-wrap">
+        <!-- 檢查中不用 disabled：保留鍵盤焦點，重複點擊由 useUpdater 合併 -->
         <button class="btn btn-primary btn-sm"
-                :disabled="updateStatus === 'checking' || updateStatus === 'downloading'"
+                :class="{ 'opacity-50': updateStatus === 'checking' }"
+                :aria-disabled="updateStatus === 'checking'"
                 @click="checkForUpdate(false)">
           {{ updateStatus === 'checking' ? '檢查中…' : '檢查更新' }}
         </button>
-        <button v-if="updateStatus === 'available'" class="btn btn-ghost btn-sm" @click="installUpdate">
-          ⬇️ 立即更新 v{{ newVersion }}
-        </button>
-        <span class="text-xs text-muted">{{ updateText }}</span>
+        <span class="text-xs text-muted break-all" role="status">{{ updateText }}</span>
       </div>
     </div>
 
@@ -174,7 +173,7 @@ import { api } from '../api/tauriCommands'
 
 const settingsStore = useSettingsStore()
 const { pref, set } = useTheme()
-const { status: updateStatus, newVersion, errorMsg, progress, checkForUpdate, installUpdate } = useUpdater()
+const { status: updateStatus, newVersion, errorMsg, checkForUpdate } = useUpdater()
 
 const appVersion = ref('—')
 
@@ -364,8 +363,7 @@ onMounted(async () => {
 const updateText = computed(() => {
   switch (updateStatus.value) {
     case 'uptodate': return '已是最新版本'
-    case 'available': return `發現新版本 v${newVersion.value}`
-    case 'downloading': return `下載中… ${progress.value}%`
+    case 'available': return `發現新版本 v${newVersion.value}，按「檢查更新」可再次查看`
     case 'error': return `檢查失敗：${errorMsg.value ?? ''}`
     default: return ''
   }

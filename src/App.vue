@@ -1,6 +1,7 @@
 <template>
   <div class="flex h-screen overflow-hidden bg-canvas">
     <OnboardingVault v-if="showOnboarding" @done="showOnboarding = false" @skip="showOnboarding = false" />
+    <UpdateDialog />
     <aside class="w-60 flex-shrink-0 flex flex-col bg-surface border-r border-border">
       <!-- 品牌 -->
       <div class="px-4 h-14 flex items-center gap-2.5 border-b border-border">
@@ -44,19 +45,6 @@
     </aside>
 
     <main class="flex-1 overflow-y-auto">
-      <!-- 更新橫幅 -->
-      <div v-if="updateStatus === 'available' || updateStatus === 'downloading'" class="px-7 pt-4">
-        <div class="alert tone-accent flex items-center gap-3">
-          <span class="text-sm flex-1" style="color: var(--c-accent);">
-            <template v-if="updateStatus === 'available'">🎉 發現新版本 v{{ newVersion }}，要立即更新嗎？</template>
-            <template v-else>下載並安裝中… {{ progress }}%（完成後將自動重啟）</template>
-          </span>
-          <template v-if="updateStatus === 'available'">
-            <button class="btn btn-primary btn-sm" @click="installUpdate">立即更新</button>
-            <button class="btn btn-ghost btn-sm" @click="dismiss">稍後</button>
-          </template>
-        </div>
-      </div>
       <div class="max-w-5xl mx-auto px-7 py-6">
         <RouterView />
       </div>
@@ -75,6 +63,7 @@ import { useTheme } from './composables/useTheme'
 import { useUpdater } from './composables/useUpdater'
 import { api } from './api/tauriCommands'
 import OnboardingVault from './components/OnboardingVault.vue'
+import UpdateDialog from './components/UpdateDialog.vue'
 
 const reviewStore = useReviewStore()
 const projectStore = useProjectStore()
@@ -83,7 +72,7 @@ const { activeBase, toggle } = useTheme()
 
 const appVersion = ref('0.1.0')
 const showOnboarding = ref(false)
-const { status: updateStatus, newVersion, progress, checkForUpdate, installUpdate, dismiss } = useUpdater()
+const { checkForUpdate } = useUpdater()
 
 const navGroups = [
   {
@@ -126,7 +115,7 @@ onMounted(async () => {
   await reviewStore.fetchItems()
   // 預熱技能庫快取，讓首次進「技能管理」也免載入殘影（非阻塞、失敗不打擾）
   skillStore.fetchLibrary().catch(() => { /* 未設 vault 等情況 → 進頁時再抓 */ })
-  // 啟動時靜默檢查更新（失敗不打擾；有新版才顯示橫幅）
+  // 啟動時靜默檢查更新（失敗不打擾；有新版且未略過才彈出對話框）
   checkForUpdate(true)
 })
 </script>
