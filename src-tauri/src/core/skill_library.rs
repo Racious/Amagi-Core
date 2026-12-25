@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use crate::AppError;
 
@@ -119,7 +120,7 @@ fn collect_skills(dir: &Path) -> Vec<(String, String)> {
 pub fn list_library_skills(vault_root: &Path) -> Vec<LibrarySkill> {
     let codex = crate::utils::fs_utils::global_codex_skills_dir();
     let claude = crate::utils::fs_utils::global_claude_skills_dir();
-    list_with_globals(vault_root, [codex.as_deref(), claude.as_deref()])
+    list_with_globals(vault_root, CopyIndex::new([codex, claude]))
 }
 
 /// 同一目標的 Codex 與 Claude 技能副本相對於正本的狀態。
@@ -133,39 +134,96 @@ pub enum Distribution {
     Stale,
 }
 
-fn distribution(bases: [Option<&Path>; 2], slug: &str, content: &str) -> Distribution {
-    let mut matching = 0;
-    for base in bases.into_iter().flatten() {
-        match std::fs::read(base.join(slug).join("SKILL.md")) {
-            Ok(bytes) if bytes == content.as_bytes() => matching += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            // 包含目錄與權限錯誤，不能因此中斷整份清單。
-            _ => return Distribution::Stale,
+/// 同一目標的 Codex 與 Claude 技能目錄。建立時各列一次目錄，之後只讀取確實存在的副本，
+/// 不必逐技能試讀。僅供單次查詢使用，不跨查詢保留，外部改檔後重查即為最新。
+pub struct CopyIndex([Option<CopyDir>; 2]);
+
+struct CopyDir {
+    path: PathBuf,
+    /// 小寫化的項目名稱；無法完整列出目錄時為 None，改回逐一試讀。
+    names: Option<HashSet<String>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 本執行緒的（列目錄次數, 副本讀取次數）
+    static COPY_IO: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl CopyIndex {
+    fn new(dirs: [Option<PathBuf>; 2]) -> Self {
+        Self(dirs.map(|dir| dir.map(|path| CopyDir { names: list_names(&path), path })))
+    }
+
+    pub fn for_project(repo: &Path) -> Self {
+        Self::new([Some(repo.join(".codex/skills")), Some(repo.join(".claude/skills"))])
+    }
+
+    /// 比對兩份副本與正本內容，非法 slug 一律回傳 Missing。
+    pub fn distribution(&self, slug: &str, content: &str) -> Distribution {
+        if !is_valid_skill_slug(slug) {
+            return Distribution::Missing;
+        }
+        let mut matching = 0;
+        for dir in self.0.iter().flatten().filter(|d| d.may_contain(slug)) {
+            #[cfg(test)]
+            COPY_IO.with(|c| c.set((c.get().0, c.get().1 + 1)));
+            match std::fs::read(dir.path.join(slug).join("SKILL.md")) {
+                Ok(bytes) if bytes == content.as_bytes() => matching += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // 包含目錄與權限錯誤，不能因此中斷整份清單。
+                _ => return Distribution::Stale,
+            }
+        }
+        match matching {
+            0 => Distribution::Missing,
+            2 => Distribution::Current,
+            _ => Distribution::Stale,
         }
     }
-    match matching {
-        0 => Distribution::Missing,
-        2 => Distribution::Current,
-        _ => Distribution::Stale,
+}
+
+impl CopyDir {
+    /// 只有能確定不存在時才回 false；多讀一次無妨，漏讀會誤判為未分發。
+    fn may_contain(&self, slug: &str) -> bool {
+        match &self.names {
+            Some(names) => !is_plain_name(slug) || names.contains(&slug.to_lowercase()),
+            None => true,
+        }
     }
 }
 
-/// 比對專案的兩份技能副本與正本內容，非法 slug 一律回傳 Missing。
-pub fn project_distribution(repo: &Path, slug: &str, content: &str) -> Distribution {
-    if !is_valid_skill_slug(slug) {
-        return Distribution::Missing;
+/// 目錄不存在視為空；其他錯誤（含列到一半失敗）回 None。
+fn list_names(dir: &Path) -> Option<HashSet<String>> {
+    #[cfg(test)]
+    COPY_IO.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().to_lowercase()))
+            .collect::<Result<_, _>>()
+            .ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+        Err(_) => None,
     }
-    let codex = repo.join(".codex/skills");
-    let claude = repo.join(".claude/skills");
-    distribution([Some(&codex), Some(&claude)], slug, content)
 }
 
-fn list_with_globals(vault_root: &Path, bases: [Option<&Path>; 2]) -> Vec<LibrarySkill> {
+/// 名稱是否只有一種寫法能開到該目錄（英文大小寫除外）。Windows 會忽略結尾的點與空白、
+/// 接受 `ABCDEF~1` 短檔名，非英文字母的大小寫對應也與 Rust 不盡相同，這些都不能只靠清單排除。
+fn is_plain_name(slug: &str) -> bool {
+    !slug.ends_with('.')
+        && slug.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.')
+                || (!c.is_ascii() && c.is_alphanumeric() && !c.is_lowercase() && !c.is_uppercase())
+        })
+}
+
+fn list_with_globals(vault_root: &Path, globals: CopyIndex) -> Vec<LibrarySkill> {
     collect_skills(&vault_root.join("_skills"))
         .into_iter()
         .map(|(slug, content)| {
             let name = parse_name(&content).unwrap_or_else(|| slug.clone());
-            let state = distribution(bases, &slug, &content);
+            let state = globals.distribution(&slug, &content);
             LibrarySkill {
                 slug, name, content,
                 distributed_global: state != Distribution::Missing,
@@ -470,7 +528,7 @@ fn copy_dir_recursive(from: &Path, to: &Path, canon_root: &Path) -> Result<(), A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Fixture {
@@ -493,9 +551,8 @@ mod tests {
         }
 
         fn check(&self, distributed: bool, stale: bool) {
-            let a = self.root.join("codex");
-            let b = self.root.join("claude");
-            let skills = list_with_globals(&self.root, [Some(&a), Some(&b)]);
+            let globals = CopyIndex::new(["codex", "claude"].map(|dir| Some(self.root.join(dir))));
+            let skills = list_with_globals(&self.root, globals);
             assert_eq!(skills.len(), 1);
             assert_eq!(skills[0].distributed_global, distributed);
             assert_eq!(skills[0].stale_global, stale);
@@ -515,6 +572,123 @@ mod tests {
     }
 
     const SOURCE: &str = "技能\r\n";
+
+    fn project_distribution(repo: &Path, slug: &str, content: &str) -> Distribution {
+        CopyIndex::for_project(repo).distribution(slug, content)
+    }
+
+    /// 改版前的逐一試讀，作為獨立對照
+    pub(crate) fn probe(repo: &Path, slug: &str, content: &str) -> Distribution {
+        let mut matching = 0;
+        for dir in [".codex/skills", ".claude/skills"] {
+            match std::fs::read(repo.join(dir).join(slug).join("SKILL.md")) {
+                Ok(bytes) if bytes == content.as_bytes() => matching += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Distribution::Stale,
+            }
+        }
+        [Distribution::Missing, Distribution::Stale, Distribution::Current].into_iter().nth(matching).unwrap()
+    }
+
+    #[test]
+    fn index_reads_only_existing_copies() {
+        let f = Fixture::new(false);
+        let content = |i: usize| format!("技能 {i}\n");
+        let repos: Vec<PathBuf> = (0..20).map(|p| f.root.join(format!("repo-{p}"))).collect();
+        for (p, repo) in repos.iter().enumerate() {
+            for agent in [".codex", ".claude"] {
+                let dir = repo.join(agent).join(format!("skills/skill-{p}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("SKILL.md"), content(p)).unwrap();
+            }
+        }
+        COPY_IO.set((0, 0));
+        let mut counts = [0; 3];
+        for repo in &repos {
+            let index = CopyIndex::for_project(repo);
+            for i in 0..100 {
+                counts[index.distribution(&format!("skill-{i}"), &content(i)) as usize] += 1;
+            }
+        }
+        assert_eq!(counts, [1980, 20, 0], "Missing／Current／Stale");
+        assert_eq!(COPY_IO.get(), (40, 40), "列目錄／副本讀取");
+    }
+
+    #[test]
+    fn index_agrees_with_probing() {
+        let f = Fixture::new(false);
+        let repo = f.root.join("repo");
+        let codex = repo.join(".codex/skills");
+        let claude = repo.join(".claude/skills");
+        let write = |dir: &Path, name: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("SKILL.md"), text).unwrap();
+        };
+        for dir in [&codex, &claude] {
+            write(dir, "same", SOURCE);
+            write(dir, "MixedCase", SOURCE);
+            write(dir, "中文技能", SOURCE);
+            write(dir, "Éclair", SOURCE);
+            write(dir, "long-skill-name-with-alias", SOURCE);
+            std::fs::create_dir_all(dir.join("empty")).unwrap();
+            std::fs::create_dir_all(dir.join("placeholder/SKILL.md")).unwrap();
+            std::fs::write(dir.join("a-file"), SOURCE).unwrap();
+        }
+        write(&codex, "half", SOURCE);
+        write(&claude, "changed", "技能\n\n");
+        write(&codex, "changed", SOURCE);
+        let slugs = ["same", "SAME", "mixedcase", "中文技能", "Éclair", "éclair", "same.", "same ", "LONG-S~1",
+            "empty", "placeholder", "a-file", "half", "changed", "missing", "未安裝"];
+        let agree = |repo: &Path| for slug in slugs {
+            assert_eq!(project_distribution(repo, slug, SOURCE), probe(repo, slug, SOURCE), "{slug}");
+        };
+        agree(&repo);
+        assert_eq!(project_distribution(&repo, "same", SOURCE), Distribution::Current);
+        assert_eq!(project_distribution(&repo, "half", SOURCE), Distribution::Stale);
+        assert_eq!(project_distribution(&repo, "changed", SOURCE), Distribution::Stale);
+        assert_eq!(project_distribution(&repo, "placeholder", SOURCE), Distribution::Stale);
+        assert_eq!(project_distribution(&repo, "missing", SOURCE), Distribution::Missing);
+        #[cfg(windows)]
+        assert_eq!(project_distribution(&repo, "SAME", SOURCE), Distribution::Current);
+        for slug in ["", ".system", "../same", "a\\b"] {
+            assert_eq!(project_distribution(&repo, slug, SOURCE), Distribution::Missing);
+        }
+
+        // 整個技能目錄不存在、或被檔案占位而無法列出
+        agree(&f.root.join("nowhere"));
+        let blocked = f.root.join("blocked");
+        std::fs::create_dir_all(blocked.join(".codex")).unwrap();
+        std::fs::write(blocked.join(".codex/skills"), "占位").unwrap();
+        write(&blocked.join(".claude/skills"), "same", SOURCE);
+        assert!(CopyIndex::for_project(&blocked).0[0].as_ref().unwrap().names.is_none(), "無法列出時應退回試讀");
+        agree(&blocked);
+        assert_eq!(project_distribution(&blocked, "same", SOURCE), Distribution::Stale);
+    }
+
+    #[test]
+    fn new_index_sees_external_changes() {
+        let f = Fixture::new(false);
+        let repo = f.root.join("repo");
+        let state = || project_distribution(&repo, "demo", SOURCE);
+        assert_eq!(state(), Distribution::Missing);
+        let files = [".codex", ".claude"].map(|a| repo.join(a).join("skills/demo/SKILL.md"));
+        for (file, expected) in files.iter().zip([Distribution::Stale, Distribution::Current]) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, SOURCE).unwrap();
+            assert_eq!(state(), expected, "新增");
+        }
+        // 長度與修改時間都相同，只有內容不同
+        let time = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
+        std::fs::write(&files[0], "技巧\r\n").unwrap();
+        std::fs::File::options().write(true).open(&files[0]).unwrap().set_modified(time).unwrap();
+        assert_eq!(state(), Distribution::Stale, "同長度更改");
+        std::fs::write(&files[0], SOURCE).unwrap();
+        assert_eq!(state(), Distribution::Current);
+        std::fs::remove_dir_all(files[1].parent().unwrap()).unwrap();
+        assert_eq!(state(), Distribution::Stale, "刪除一份");
+        std::fs::remove_dir_all(files[0].parent().unwrap()).unwrap();
+        assert_eq!(state(), Distribution::Missing, "全部刪除");
+    }
 
     #[test]
     fn b1_missing() {
@@ -607,7 +781,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = list_with_globals(&root, [None, None]);
+        let listed = list_with_globals(&root, CopyIndex::new([None, None]));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "提交流程");
         assert_eq!(listed[0].slug, "commit-flow");
@@ -627,7 +801,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = list_with_globals(&root, [None, None]);
+        let listed = list_with_globals(&root, CopyIndex::new([None, None]));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "舊技能");
         assert_eq!(listed[0].slug, "legacy");

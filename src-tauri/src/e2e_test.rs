@@ -803,3 +803,200 @@ fn e2e_init_project_vault_builds_three_buckets() {
     let res2 = project_manager::init_project_vault(&project, &vault).unwrap();
     assert!(res2.created_dirs.is_empty(), "二次 init 不應重建桶");
 }
+
+/// 把沙盒專案變成有一次提交的真實 Git 倉庫（重用沙盒內的 .git 目錄）
+fn git_init(sb: &Sandbox) {
+    git(&sb.repo, &["init", "-q", "-b", "主線"]);
+    std::fs::write(sb.repo.join("中文.txt"), "一\n").unwrap();
+    git(&sb.repo, &["add", "."]);
+    git(&sb.repo, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "初始提交"]);
+}
+
+#[test]
+fn learn_returns_summary_from_its_single_scan() {
+    use crate::commands::learn_commands::learn;
+    use crate::core::git_scanner::{self, GIT_RUNS};
+    let sb = Sandbox::new("learn-scan");
+    let project = project_manager::add_project(&sb.repo_str(), &sb.data_dir).unwrap();
+    let run = || { GIT_RUNS.set(0); let r = learn(project.id.clone(), &sb.data_dir).unwrap(); (r, GIT_RUNS.get()) };
+
+    // 尚無提交：學習不失敗，提交紀錄為空
+    std::fs::remove_dir_all(sb.repo.join(".git")).unwrap();
+    git(&sb.repo, &["init", "-q", "-b", "主線"]);
+    let (r, runs) = run();
+    assert_eq!((r.branch.as_str(), r.diff_stat.as_str(), r.recent_log.as_str(), runs), ("主線", "", "", 5));
+
+    // 無變更
+    git_init(&sb);
+    let (r, _) = run();
+    assert_eq!(r.diff_stat, "");
+    assert!(r.recent_log.contains("初始提交"));
+
+    // 有變更：概要與獨立掃描一致，且回傳不含 diff 全文
+    std::fs::write(sb.repo.join("中文.txt"), "一\n獨特內容\n").unwrap();
+    let (r, runs) = run();
+    let scan = git_scanner::scan(&project.id, &sb.repo_str()).unwrap();
+    assert_eq!(runs, 5);
+    assert_eq!((&r.branch, &r.diff_stat, &r.recent_log), (&scan.branch, &scan.diff_stat, &scan.recent_log));
+    assert!(r.diff_stat.contains("1 file changed") && scan.diff_text.contains("獨特內容"));
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(!json.contains("獨特內容") && !json.contains("diffText"), "{json}");
+    assert!(json.contains("\"diffStat\"") && json.contains("\"recentLog\""));
+
+    assert!(matches!(learn("不存在".into(), &sb.data_dir), Err(crate::AppError::ProjectNotFound(_))));
+}
+
+#[test]
+fn preview_lists_only_changed_files_and_empties_after_sync() {
+    use crate::commands::sync_commands::changed_sync_previews;
+    let sb = Sandbox::new("preview-diff");
+    let vault = sb.vault_dir();
+    std::fs::create_dir_all(&vault).unwrap();
+    let project = project_manager::add_project(&sb.repo_str(), &sb.data_dir).unwrap();
+    let items = vec![
+        mem_item(&project.id, "tech_stack", "專案記憶", "Rust", SyncScope::Project),
+        mem_item(&project.id, "tech_stack", "共用記憶", "共用內容", SyncScope::Shared),
+        mem_item(&project.id, "tech_stack", "全域記憶", "全域內容", SyncScope::Global),
+    ];
+    review_queue::add_items(&sb.data_dir, items.clone()).unwrap();
+
+    let preview = || changed_sync_previews(&project.id, &sb.data_dir);
+    assert!(matches!(preview(), Err(crate::AppError::InvalidPath(_))), "未設 vault 時維持擋下");
+    std::fs::write(sb.data_dir.join("vault.json"), serde_json::json!({ "vaultPath": vault, "pointerWritten": false }).to_string()).unwrap();
+
+    // 專案、共用、全域三種來源都在，且全為新檔的新增行
+    let list = preview().unwrap();
+    let text: Vec<&str> = list.iter().flat_map(|p| &p.lines).map(String::as_str).collect();
+    for name in ["專案記憶", "共用記憶", "全域記憶"] {
+        assert!(text.iter().any(|l| l.contains(name)), "缺 {name}");
+    }
+    assert!(list.iter().all(|p| p.is_new_file && p.lines.iter().all(|l| l.starts_with('+'))));
+
+    // 寫出專案層後，專案檔不再列出，只剩跨專案記憶
+    agent_exporter::sync_agent_files(&sb.repo_str(), project.vault_folder.as_deref(), Some(&vault), &items[..1], &items[..1]).unwrap();
+    let repo_files = || preview().unwrap().into_iter().filter(|p| p.file_path.ends_with("AGENTS.md")).collect::<Vec<_>>();
+    assert!(repo_files().is_empty(), "{:?}", repo_files());
+
+    // 只改換行不算變更；實際改一行則為一刪一增
+    let agents = sb.repo.join("AGENTS.md");
+    let original = std::fs::read_to_string(&agents).unwrap().replace("\r\n", "\n");
+    std::fs::write(&agents, original.replace('\n', "\r\n")).unwrap();
+    assert!(repo_files().is_empty());
+    let mut lines: Vec<&str> = original.lines().collect();
+    let first = std::mem::replace(&mut lines[0], "外部改過");
+    std::fs::write(&agents, lines.join("\r\n")).unwrap();
+    let changed = repo_files();
+    let marked: Vec<&String> = changed[0].lines.iter().filter(|l| !l.starts_with(' ')).collect();
+    assert_eq!(marked, ["-外部改過", format!("+{first}").as_str()]);
+}
+
+// ── 效能量測（手動執行）────────────────────────────────────
+// cargo test --release --locked --manifest-path src-tauri/Cargo.toml perf_ -- --ignored --nocapture --test-threads=1
+// 全程只用暫存目錄；每項先暖跑一次，再取 7 次的中位數。
+mod perf {
+    use super::*;
+    use crate::core::{git_scanner, skill_library};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// 回傳（首次, 之後 7 次的中位數）
+    fn measure(mut f: impl FnMut()) -> (Duration, Duration) {
+        let mut time = || { let t = Instant::now(); f(); t.elapsed() };
+        let first = time();
+        let mut runs: Vec<Duration> = (0..7).map(|_| time()).collect();
+        runs.sort();
+        (first, runs[3])
+    }
+
+    fn report(name: &str, f: impl FnMut()) {
+        let (first, median) = measure(f);
+        println!("PERF {name}: first={first:.2?} median={median:.2?}");
+    }
+
+    #[test]
+    #[ignore = "效能量測"]
+    fn perf_git_scan() {
+        let sb = Sandbox::new("perf-git");
+        std::fs::remove_dir_all(sb.repo.join(".git")).unwrap();
+        git(&sb.repo, &["init", "-q"]);
+        for i in 0..300 {
+            std::fs::write(sb.repo.join(format!("f{i}.txt")), "內容\n".repeat(200)).unwrap();
+        }
+        git(&sb.repo, &["add", "."]);
+        git(&sb.repo, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "初始"]);
+        for i in 0..30 {
+            std::fs::write(sb.repo.join(format!("f{i}.txt")), "變更\n".repeat(200)).unwrap();
+        }
+        let path = sb.repo_str();
+        let scan = || { git_scanner::scan("p", &path).unwrap(); };
+        report("git scan x1 (5 commands)", scan);
+        report("git scan x2 (10 commands)", || { scan(); scan(); });
+    }
+
+    #[test]
+    #[ignore = "效能量測"]
+    fn perf_preview_diff() {
+        use crate::{core::preview_diff::{changed_previews, tests::legacy_common}, models::sync::FileDiffPreview};
+        let lines = |n: usize, tag: &str| (0..n).map(|i| format!("{tag} {i}")).collect::<Vec<_>>();
+        for n in [1000, 3000, 20000] {
+            let old = lines(n, "行");
+            let mut one = old.clone();
+            one[n / 2] = "改".into();
+            // 7919 與 n 互質：同一批行的重排，頭尾與單側行皆無法略過，為最差情形之一
+            let shuffled: Vec<String> = (0..n).map(|i| old[i * 7919 % n].clone()).collect();
+            for (name, new) in [("replace one", one), ("all different", lines(n, "新")), ("shuffled", shuffled)] {
+                let raw = vec![FileDiffPreview { file_path: "f".into(), current_content: Some(old.join("\r\n")), new_content: new.join("\n"), is_new_file: false }];
+                report(&format!("diff {n} lines, {name}"), || { assert_eq!(changed_previews(raw.clone()).len(), 1); });
+                // 舊演算法的矩陣隨行數平方成長，大檔不量
+                if n <= 3000 {
+                    let (a, b): (Vec<&str>, Vec<&str>) = (old.iter().map(|s| &**s).collect(), new.iter().map(|s| &**s).collect());
+                    report(&format!("legacy LCS matrix {n} lines, {name}"), || { std::hint::black_box(legacy_common(&a, &b)); });
+                }
+            }
+        }
+    }
+
+    /// 100 正本 × 20 專案，各專案只裝一個且雙副本相符
+    pub(super) fn skill_fixture(root: &Path) -> Vec<PathBuf> {
+        for i in 0..100 {
+            let dir = root.join(format!("vault/_skills/skill-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: 技能{i}\n---\n{}", "內容\n".repeat(200))).unwrap();
+        }
+        (0..20).map(|p| {
+            let repo = root.join(format!("repo-{p}"));
+            for agent in [".codex", ".claude"] {
+                let dir = repo.join(agent).join(format!("skills/skill-{p}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::copy(root.join(format!("vault/_skills/skill-{p}/SKILL.md")), dir.join("SKILL.md")).unwrap();
+            }
+            repo
+        }).collect()
+    }
+
+    #[test]
+    #[ignore = "效能量測"]
+    fn perf_skill_distribution() {
+        let sb = Sandbox::new("perf-skill");
+        let root = sb.repo.parent().unwrap().to_path_buf();
+        let repos = skill_fixture(&root);
+        let skills: Vec<(String, String)> = (0..100).map(|i| {
+            let slug = format!("skill-{i}");
+            let content = std::fs::read_to_string(root.join(format!("vault/_skills/{slug}/SKILL.md"))).unwrap();
+            (slug, content)
+        }).collect();
+        let current = skill_library::Distribution::Current;
+        report("skill 100x20 pairwise (legacy)", || {
+            let hits = repos.iter().flat_map(|r| skills.iter().map(move |(s, c)| skill_library::tests::probe(r, s, c)))
+                .filter(|d| *d == current).count();
+            assert_eq!(hits, 20);
+        });
+        report("skill 100x20 indexed", || {
+            let hits: usize = repos.iter().map(|r| {
+                let copies = skill_library::CopyIndex::for_project(r);
+                skills.iter().filter(|(s, c)| copies.distribution(s, c) == current).count()
+            }).sum();
+            assert_eq!(hits, 20);
+        });
+    }
+}

@@ -8,6 +8,7 @@ pub mod pending_scanner;
 pub mod review_queue;
 pub mod greylist;
 pub mod agent_exporter;
+pub mod preview_diff;
 pub mod workflow_manager;
 pub mod bridge_engine;
 pub mod vault_manager;

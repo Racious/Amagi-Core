@@ -20,10 +20,18 @@ fn is_allowed(args: &[&str]) -> bool {
     ALLOWED_ARGS.iter().any(|allowed| *allowed == args)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 本執行緒經 `run_git` 啟動的 Git 次數
+    pub(crate) static GIT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run_git(project_path: &str, args: &[&str]) -> Result<String, AppError> {
     if !is_allowed(args) {
         return Err(AppError::CommandNotAllowed(format!("git {}", args.join(" "))));
     }
+    #[cfg(test)]
+    GIT_RUNS.with(|n| n.set(n.get() + 1));
     let output = crate::utils::proc::command("git")
         .args(args)
         .current_dir(project_path)

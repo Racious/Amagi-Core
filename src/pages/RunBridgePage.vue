@@ -11,7 +11,7 @@
     <!-- 專案選擇 -->
     <div class="card p-4">
       <label class="text-xs font-bold uppercase tracking-wider text-muted">專案</label>
-      <select v-model="selectedId" @change="onProjectChange"
+      <select v-model="selectedId" :disabled="busy"
               class="select mt-2">
         <option :value="null" disabled>請選擇專案…</option>
         <option v-for="p in initializedProjects" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -22,8 +22,18 @@
       {{ error }}
     </div>
 
-    <!-- ① 沒有進行中的流程 → 開始表單 -->
-    <div v-if="selectedId && !activeRun"
+    <div v-if="notice" class="alert tone-warning">
+      {{ notice }}
+    </div>
+
+    <!-- 尚未確認有無進行中的流程：不提供開始表單，以免覆蓋既有流程 -->
+    <div v-if="activeId && !loaded" class="card p-5 text-center text-sm text-muted">
+      <template v-if="loading">讀取流程狀態…</template>
+      <button v-else @click="loadRun" class="btn btn-ghost btn-sm">重新讀取</button>
+    </div>
+
+    <!-- ① 確認沒有進行中的流程 → 開始表單 -->
+    <div v-if="loaded && !activeRun"
          class="card p-5 space-y-4">
       <div>
         <label class="text-xs font-bold uppercase tracking-wider text-muted">流程類型</label>
@@ -122,18 +132,24 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { api, type BridgeRun, type BridgeRunStatus, type BridgeStepStatus } from '../api/tauriCommands'
 import { useProjectStore } from '../stores/projectStore'
 
 const projectStore = useProjectStore()
 
 const selectedId = ref<string | null>(null)
-const activeRun = ref<BridgeRun | null>(null)
+/** 查詢成功的流程狀態與所屬專案；null＝尚未確認，run 為 null 才是確定沒有流程 */
+const loaded = ref<{ projectId: string; run: BridgeRun | null } | null>(null)
+const activeRun = computed(() => loaded.value?.run ?? null)
+const loading = ref(false)
 const chosenWorkflow = ref('feature-dev')
 const taskInput = ref('')
+/** 開始、推進或中止已送出、尚未回來 */
 const busy = ref(false)
 const error = ref<string | null>(null)
+/** 選取失效的說明，或改選後才回來的操作結果 */
+const notice = ref<string | null>(null)
 const copied = ref(false)
 
 const workflowTypes = [
@@ -142,7 +158,9 @@ const workflowTypes = [
 ]
 
 const initializedProjects = computed(() => projectStore.projects.filter(p => p.initialized))
-const canStart = computed(() => !!selectedId.value && taskInput.value.trim().length > 0)
+/** 可操作的專案：選取值須仍在下拉清單內，否則視為未選。查詢與操作一律以此為準 */
+const activeId = computed(() => initializedProjects.value.find(p => p.id === selectedId.value)?.id ?? null)
+const canStart = computed(() => !!activeId.value && taskInput.value.trim().length > 0)
 const currentStep = computed(() =>
   activeRun.value ? activeRun.value.steps[activeRun.value.currentStep] : null)
 const instructionLine = computed(() =>
@@ -160,64 +178,93 @@ function statusTone(s: BridgeRunStatus) {
   return 'tone-warning'
 }
 
-async function onProjectChange() {
-  activeRun.value = null
-  error.value = null
-  if (selectedId.value) await loadRun()
-}
+/** 畫面所屬查詢的世代；較早的查詢與操作回來時不得再更新畫面 */
+let generation = 0
+
+watch(activeId, (id) => {
+  if (id) notice.value = null
+  void loadRun()
+}, { flush: 'sync' })
+
+/** 選取曾因失效被清空；之後只由使用者重選，不套用預設專案 */
+let mustReselect = false
+
+// 由總覽帶入、或清單更新後不再可選的專案：清空並請使用者重選
+watch([selectedId, activeId], ([selected, active]) => {
+  if (!selected || active) return
+  const name = projectStore.projects.find((p) => p.id === selected)?.name
+  mustReselect = true
+  selectedId.value = null
+  notice.value = `${name ? `「${name}」` : '先前選取的專案'}目前無法執行流程（未初始化或已移除），請重新選擇專案。`
+}, { flush: 'sync' })
 
 async function loadRun() {
-  if (!selectedId.value) return
+  const projectId = activeId.value
+  const current = ++generation
+  loaded.value = null
+  error.value = null
+  loading.value = !!projectId
+  if (!projectId) return
   try {
-    const run = await api.getBridgeRun(selectedId.value)
+    const run = await api.getBridgeRun(projectId)
     // 只有進行中的才顯示為 active；已完成的也顯示（讓使用者看到結果）
-    activeRun.value = run && run.status !== 'cancelled' ? run : null
+    if (current === generation) loaded.value = { projectId, run: run && run.status !== 'cancelled' ? run : null }
   } catch (e) {
-    error.value = (e as any)?.message ?? String(e)
+    if (current === generation) error.value = (e as any)?.message ?? String(e)
+  } finally {
+    if (current === generation) loading.value = false
+  }
+}
+
+/** 對畫面上這份流程所屬的專案送出操作；回傳值為操作後的流程 */
+async function act(label: string, send: (projectId: string) => Promise<BridgeRun | null>) {
+  if (!loaded.value || loaded.value.projectId !== activeId.value || busy.value) return
+  const { projectId } = loaded.value
+  const name = projectStore.projects.find((p) => p.id === projectId)?.name ?? projectId
+  const current = generation
+  /** 已送出的操作無法收回：改選或選取失效後仍告知結果，但不動目前的畫面 */
+  const late = (outcome: string) => {
+    notice.value = `先前送出：「${name}」的流程${label}${outcome}`
+    // 已切回同一專案：途中讀到的可能是操作前的狀態
+    if (activeId.value === projectId) void loadRun()
+  }
+  busy.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const run = await send(projectId)
+    if (current === generation) loaded.value = { projectId, run }
+    else late('已完成')
+  } catch (e) {
+    const message = (e as any)?.message ?? String(e)
+    if (current === generation) error.value = message
+    else late(`失敗：${message}`)
+  } finally {
+    busy.value = false
   }
 }
 
 async function startRun() {
-  if (!selectedId.value || !canStart.value) return
-  busy.value = true
-  error.value = null
-  try {
-    activeRun.value = await api.startBridgeRun(selectedId.value, chosenWorkflow.value, taskInput.value.trim())
-  } catch (e) {
-    error.value = (e as any)?.message ?? String(e)
-  } finally {
-    busy.value = false
-  }
+  if (activeRun.value || !canStart.value) return
+  await act('開始', (projectId) => api.startBridgeRun(projectId, chosenWorkflow.value, taskInput.value.trim()))
 }
 
 async function advance() {
-  if (!selectedId.value) return
-  busy.value = true
-  error.value = null
-  try {
-    activeRun.value = await api.advanceBridgeRun(selectedId.value)
-  } catch (e) {
-    error.value = (e as any)?.message ?? String(e)
-  } finally {
-    busy.value = false
-  }
+  if (activeRun.value?.status !== 'awaitingResult') return
+  await act('推進', (projectId) => api.advanceBridgeRun(projectId))
 }
 
 async function cancelRun() {
-  if (!selectedId.value) return
-  busy.value = true
-  try {
-    await api.cancelBridgeRun(selectedId.value)
-    activeRun.value = null
-  } catch (e) {
-    error.value = (e as any)?.message ?? String(e)
-  } finally {
-    busy.value = false
-  }
+  if (!activeRun.value) return
+  await act('中止', async (projectId) => {
+    await api.cancelBridgeRun(projectId)
+    return null
+  })
 }
 
 function resetRun() {
-  activeRun.value = null
+  if (!loaded.value || activeRun.value?.status !== 'done' || busy.value) return
+  loaded.value = { ...loaded.value, run: null }
   taskInput.value = ''
 }
 
@@ -231,7 +278,8 @@ async function copyInstruction() {
 
 onMounted(async () => {
   if (projectStore.projects.length === 0) await projectStore.fetchProjects()
-  selectedId.value = projectStore.selectedProjectId ?? initializedProjects.value[0]?.id ?? null
-  if (selectedId.value) await loadRun()
+  if (mustReselect) return
+  // 等待期間使用者可能已自行選好專案
+  selectedId.value ??= projectStore.selectedProjectId ?? initializedProjects.value[0]?.id ?? null
 })
 </script>

@@ -28,6 +28,11 @@ pub struct LearnResult {
     /// 該筆知識無聲消失。故一律回報給前端呈現。
     pub pending_skipped: Vec<PendingSkipped>,
     pub candidate_ids: Vec<String>,
+    /// 以下為本次學習所用掃描的概要，供前端直接顯示，不必再掃一次。
+    /// 刻意不含 diff 全文：可能很大，且未經安全過濾。
+    pub branch: String,
+    pub diff_stat: String,
+    pub recent_log: String,
 }
 
 /// 被安全過濾擋下的 pending 投遞檔摘要（N3 可見化）。
@@ -71,4 +76,14 @@ pub struct FileDiffPreview {
     pub current_content: Option<String>,
     pub new_content: String,
     pub is_new_file: bool,
+}
+
+/// 傳給前端的單檔差異：只含標記行，不重送兩份原文。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDiffPreview {
+    pub file_path: String,
+    pub is_new_file: bool,
+    /// 首字元為標記：`+` 新增、`-` 刪除、空白為未變；其後為該行原文
+    pub lines: Vec<String>,
 }

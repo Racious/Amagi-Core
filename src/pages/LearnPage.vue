@@ -50,21 +50,21 @@
     </div>
 
     <!-- Diff 摘要 -->
-    <div v-if="scanResult" class="card overflow-hidden">
+    <div v-if="learnResult" class="card overflow-hidden">
       <div class="p-4 border-b border-border bg-surface-2">
         <div class="font-bold text-sm text-fg">
-          分支：<span style="color: var(--c-accent)">{{ scanResult.branch }}</span>
+          分支：<span style="color: var(--c-accent)">{{ learnResult.branch }}</span>
         </div>
       </div>
 
       <div class="p-4 border-b border-border">
         <div class="text-xs font-bold mb-2 text-muted">變更概要</div>
-        <pre class="text-xs whitespace-pre-wrap bg-surface-2 text-fg font-mono">{{ scanResult.diffStat || '（無變更）' }}</pre>
+        <pre class="text-xs whitespace-pre-wrap bg-surface-2 text-fg font-mono">{{ learnResult.diffStat || '（無變更）' }}</pre>
       </div>
 
       <div class="p-4">
         <div class="text-xs font-bold mb-2 text-muted">最近提交</div>
-        <pre class="text-xs bg-surface-2 text-muted font-mono">{{ scanResult.recentLog || '（無記錄）' }}</pre>
+        <pre class="text-xs bg-surface-2 text-muted font-mono">{{ learnResult.recentLog || '（無記錄）' }}</pre>
       </div>
     </div>
   </div>
@@ -75,15 +75,17 @@ import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useProjectStore } from '../stores/projectStore'
 import { useReviewStore } from '../stores/reviewStore'
-import { api, type ScanResult, type LearnResult } from '../api/tauriCommands'
+import { api, type LearnResult } from '../api/tauriCommands'
 
 const projectStore = useProjectStore()
 const reviewStore = useReviewStore()
 const selectedId = ref('')
 const loading = ref(false)
-const error = ref<string | null>(null)
-const scanResult = ref<ScanResult | null>(null)
-const learnResult = ref<LearnResult | null>(null)
+// 結果與錯誤都記住所屬專案，切換選取後不會誤顯在另一專案下
+const last = ref<{ projectId: string; result?: LearnResult; error?: string } | null>(null)
+const shown = computed(() => (last.value?.projectId === selectedId.value ? last.value : null))
+const learnResult = computed(() => shown.value?.result ?? null)
+const error = computed(() => shown.value?.error ?? null)
 
 /** Agent 投遞草稿數的附註：技能／記憶各自有數才列出，兩者皆 0 則不顯示括號 */
 const agentDraftNote = computed(() => {
@@ -96,18 +98,15 @@ const agentDraftNote = computed(() => {
 })
 
 async function doLearn() {
-  if (!selectedId.value) return
+  const projectId = selectedId.value
+  if (!projectId) return
   loading.value = true
-  error.value = null
+  last.value = null
   try {
-    learnResult.value = await api.learnFromProject(selectedId.value)
+    last.value = { projectId, result: await api.learnFromProject(projectId) }
     await reviewStore.fetchItems()
-    // 變更概要（分支/diff 概要/最近提交）學習後自動附上——純顯示資訊，失敗不影響學習結果
-    try {
-      scanResult.value = await api.scanProject(selectedId.value)
-    } catch { /* 概要卡缺席即可，不蓋掉學習成功訊息 */ }
   } catch (e: any) {
-    error.value = e?.message ?? String(e)
+    last.value = { projectId, result: last.value?.result, error: e?.message ?? String(e) }
   } finally {
     loading.value = false
   }

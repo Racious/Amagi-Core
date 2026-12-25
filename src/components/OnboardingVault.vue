@@ -94,9 +94,11 @@
 import { ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { api, type LibrarySkill } from '../api/tauriCommands'
+import { useSkillStore } from '../stores/skillStore'
 
 defineEmits<{ done: []; skip: [] }>()
 
+const skillStore = useSkillStore()
 const busy = ref(false)
 const done = ref(false)
 const warn = ref('')
@@ -134,7 +136,8 @@ async function chooseVault() {
     isGitRepo.value = st.isGitRepo
     // 讀技能庫供全域分發引導；失敗不擋流程，但區分「讀取失敗」與「確實無技能」（Codex 低）
     try {
-      librarySkills.value = await api.listLibrarySkills()
+      await skillStore.fetchLibrary()
+      librarySkills.value = skillStore.library
     } catch {
       librarySkills.value = []
       skillLoadWarn.value = '無法讀取技能清單，可稍後到「技能」頁分發。'

@@ -108,7 +108,7 @@
           <template v-if="!confirmingPromote">
             <button v-if="!deletePreview && !deleteError"
                     class="btn btn-danger btn-sm" :disabled="busy" @click="askDelete">
-              {{ busy ? '檢查中…' : '🗑 刪除' }}
+              {{ previewing ? '檢查中…' : '🗑 刪除' }}
             </button>
             <template v-else-if="deletePreview">
               <button class="btn btn-danger btn-sm" :disabled="busy" @click="doDelete">
@@ -161,12 +161,27 @@ const lens = ref<string>('all') // 'all' | 'shared' | 'global' | <projectId>
 const query = ref('')
 const detail = ref<ReviewItem | null>(null)
 const confirmingPromote = ref(false)
-const busy = ref(false)
+const previewing = ref(false)
+/** 刪除或升級已送出、尚未回來 */
+const writing = ref(false)
+const busy = computed(() => previewing.value || writing.value)
 const msg = ref('')
-/** 非 null＝刪除已進入第二段確認（內容為後端預覽：落點、git 復原性、是否全域） */
-const deletePreview = ref<MemoryDeletionPreview | null>(null)
+/** 非 null＝刪除已進入第二段確認。預覽與它查的那筆記憶綁在一起，確認刪除只認這裡的目標 */
+const deletion = ref<{ target: MemoryTarget; preview: MemoryDeletionPreview } | null>(null)
+/** 後端預覽：落點、git 復原性、是否全域 */
+const deletePreview = computed(() => deletion.value?.preview ?? null)
 /** 預覽或刪除失敗訊息（例如同 id 多筆需人工消歧）—— 顯示在跳窗內，不吞掉 */
 const deleteError = ref<string | null>(null)
+
+/** 刪除 API 的定位鍵；id 可能跨範圍、跨專案重複，三者合起來才是一筆 */
+type MemoryTarget = { scope: SyncScope; projectId: string | null; id: string }
+
+function targetOf(m: ReviewItem): MemoryTarget {
+  return { scope: m.syncScope, projectId: m.syncScope === 'project' ? m.projectId : null, id: m.id }
+}
+
+/** 跳窗內容的世代；換一筆、關閉、取消或重新查詢都遞增，較早的請求回來時不得再更新跳窗 */
+let generation = 0
 
 function projectName(id: string): string {
   return projectStore.projects.find(p => p.id === id)?.name ?? id
@@ -261,71 +276,78 @@ function close() {
 }
 
 function resetDelete() {
-  deletePreview.value = null
+  generation++
+  previewing.value = false
+  deletion.value = null
   deleteError.value = null
 }
 function cancelDelete() {
-  resetDelete()
+  if (!busy.value) resetDelete()
 }
 
 /** 刪除第一段：向後端要預覽。走與刪除相同的安全閘，
  *  故「同 id 多筆」「身分無法確認」等 fail-closed 會在此就顯示，不會等到確認後才失敗。 */
 async function askDelete() {
-  if (!detail.value) return
-  busy.value = true
+  if (!detail.value || busy.value) return
   resetDelete()
+  const current = generation
+  const target = targetOf(detail.value)
+  previewing.value = true
   msg.value = ''
   try {
-    deletePreview.value = await api.previewMemoryDeletion(
-      detail.value.syncScope,
-      detail.value.syncScope === 'project' ? detail.value.projectId : null,
-      detail.value.id,
-    )
+    const preview = await api.previewMemoryDeletion(target.scope, target.projectId, target.id)
+    if (current === generation) deletion.value = { target, preview }
   } catch (e: any) {
-    deleteError.value = `無法刪除：${e?.message ?? e}`
+    if (current === generation) deleteError.value = `無法刪除：${e?.message ?? e}`
   } finally {
-    busy.value = false
+    if (current === generation) previewing.value = false
   }
 }
 
-/** 刪除第二段：實際執行。warnings 非空＝vault 已刪但衍生物未完全刷新，須照實呈現。 */
+/** 刪除第二段：對預覽過的那筆實際執行。warnings 非空＝vault 已刪但衍生物未完全刷新，須照實呈現。 */
 async function doDelete() {
-  if (!detail.value) return
-  const title = detail.value.title
-  busy.value = true
+  if (!detail.value || !deletion.value || busy.value) return
+  const { target } = deletion.value
+  const shown = targetOf(detail.value)
+  if (shown.scope !== target.scope || shown.projectId !== target.projectId || shown.id !== target.id) return
+  const { title } = detail.value
+  const current = generation
+  writing.value = true
   msg.value = ''
   try {
-    const r = await api.deleteMemory(
-      detail.value.syncScope,
-      detail.value.syncScope === 'project' ? detail.value.projectId : null,
-      detail.value.id,
-    )
+    const r = await api.deleteMemory(target.scope, target.projectId, target.id)
     msg.value = `已刪除「${title}」（${r.deletedFile}）。`
     if (r.warnings.length > 0) msg.value += ` ⚠ ${r.warnings.join(' ')}`
-    close()
+    if (current === generation) close()
     await loadMemories()
   } catch (e: any) {
-    deleteError.value = `刪除失敗：${e?.message ?? e}`
-    deletePreview.value = null
+    if (current === generation) {
+      deleteError.value = `刪除失敗：${e?.message ?? e}`
+      deletion.value = null
+    } else {
+      msg.value = `刪除「${title}」失敗：${e?.message ?? e}`
+    }
   } finally {
-    busy.value = false
+    writing.value = false
   }
 }
 
 async function doPromote() {
-  if (!detail.value) return
-  busy.value = true
+  if (!detail.value || !confirmingPromote.value || busy.value) return
+  const { title, projectId, id } = detail.value
+  const current = generation
+  writing.value = true
   msg.value = ''
   try {
-    const r = await api.promoteMemory(detail.value.projectId, detail.value.id)
-    msg.value = `已將「${detail.value.title}」升級為共用記憶。`
+    const r = await api.promoteMemory(projectId, id)
+    msg.value = `已將「${title}」升級為共用記憶。`
     if (r.warnings.length > 0) msg.value += ` ⚠ ${r.warnings.join(' ')}`
-    close()
+    if (current === generation) close()
     await loadMemories()
   } catch (e: any) {
-    msg.value = `升級失敗：${e?.message ?? e}`
+    msg.value = `升級「${title}」失敗：${e?.message ?? e}`
   } finally {
-    busy.value = false
+    writing.value = false
   }
 }
 </script>

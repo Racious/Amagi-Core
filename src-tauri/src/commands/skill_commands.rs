@@ -38,18 +38,21 @@ pub async fn list_library_skills(state: State<'_, AppState>) -> Result<Vec<Libra
         None => return Ok(vec![]),
     };
     // 已註冊專案：用來判定每個技能目前分發到哪些專案目錄（供前端透鏡式分發頁）。
-    let projects = project_manager::list_projects(&state.data_dir);
+    let projects: Vec<_> = project_manager::list_projects(&state.data_dir)
+        .into_iter()
+        .map(|p| (skill_library::CopyIndex::for_project(Path::new(&p.path)), p.path))
+        .collect();
     Ok(skill_library::list_library_skills(Path::new(&vault_root))
         .into_iter()
         .map(|s| {
             let mut distributed_projects = Vec::new();
             let mut stale_projects = Vec::new();
-            for p in &projects {
-                let state = skill_library::project_distribution(Path::new(&p.path), &s.slug, &s.content);
+            for (copies, path) in &projects {
+                let state = copies.distribution(&s.slug, &s.content);
                 if state != skill_library::Distribution::Missing {
-                    distributed_projects.push(p.path.clone());
+                    distributed_projects.push(path.clone());
                     if state == skill_library::Distribution::Stale {
-                        stale_projects.push(p.path.clone());
+                        stale_projects.push(path.clone());
                     }
                 }
             }

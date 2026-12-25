@@ -1,8 +1,8 @@
 use tauri::State;
 use crate::{AppError, AppState};
-use crate::models::sync::{SyncResult, FileDiffPreview, ItemConflict};
+use crate::models::sync::{SyncResult, SyncDiffPreview, ItemConflict};
 use crate::models::review::{ReviewStatus, ReviewItem, ReviewItemType, SyncScope};
-use crate::core::{project_manager, review_queue, agent_exporter, conflict_filter, vault_manager};
+use crate::core::{project_manager, review_queue, agent_exporter, conflict_filter, preview_diff, vault_manager};
 
 /// 掃描待同步項目，回傳偵測到衝突的項目
 fn scan_item_conflicts(items: &[ReviewItem]) -> Vec<ItemConflict> {
@@ -221,12 +221,23 @@ pub async fn sync_agent_files(
 pub async fn preview_sync_diff(
     project_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<FileDiffPreview>, AppError> {
+) -> Result<Vec<SyncDiffPreview>, AppError> {
     let data_dir = state.data_dir.clone();
-    let project = project_manager::get_project(&project_id, &data_dir)
-        .ok_or_else(|| AppError::ProjectNotFound(project_id.clone()))?;
+    // 讀檔與差異計算可能耗時，移出 async 執行緒
+    tauri::async_runtime::spawn_blocking(move || changed_sync_previews(&project_id, &data_dir))
+        .await
+        .map_err(|e| AppError::Io(format!("產生同步預覽失敗：{e}")))?
+}
 
-    let all_items = review_queue::list_items(&data_dir, Some(&project_id));
+/// 合併專案、全域與共用預覽，只留會變動的檔案並算出逐行差異。
+pub(crate) fn changed_sync_previews(
+    project_id: &str,
+    data_dir: &std::path::Path,
+) -> Result<Vec<SyncDiffPreview>, AppError> {
+    let project = project_manager::get_project(project_id, data_dir)
+        .ok_or_else(|| AppError::ProjectNotFound(project_id.to_string()))?;
+
+    let all_items = review_queue::list_items(data_dir, Some(project_id));
     let accepted: Vec<ReviewItem> = all_items.iter()
         .filter(|i| i.status == ReviewStatus::Accepted)
         .cloned()
@@ -237,13 +248,13 @@ pub async fn preview_sync_diff(
             && matches!(i.status, ReviewStatus::Accepted | ReviewStatus::Synced))
         .cloned()
         .collect();
-    let all_cross_memory: Vec<ReviewItem> = review_queue::list_items(&data_dir, None)
+    let all_cross_memory: Vec<ReviewItem> = review_queue::list_items(data_dir, None)
         .into_iter()
         .filter(|i| i.item_type == ReviewItemType::Memory
             && matches!(i.sync_scope, SyncScope::Global | SyncScope::Shared)
             && matches!(i.status, ReviewStatus::Accepted | ReviewStatus::Synced))
         .collect();
-    let vault_root = vault_manager::get_vault_config(&data_dir).vault_path;
+    let vault_root = vault_manager::get_vault_config(data_dir).vault_path;
     // 與 sync 一致的 hard gate：vault 未設 + 有專案記憶/技能/跨專案記憶 → preview 也報錯。
     let has_skills = accepted.iter().any(|i| i.item_type == ReviewItemType::Skill);
     let has_cross = all_cross_memory.iter().any(|i| i.status == ReviewStatus::Accepted);
@@ -267,7 +278,7 @@ pub async fn preview_sync_diff(
         previews.extend(agent_exporter::preview_global_memory(vroot, &all_cross_memory));
         previews.extend(agent_exporter::preview_shared_memory(vroot, &all_cross_memory));
     }
-    Ok(previews)
+    Ok(preview_diff::changed_previews(previews))
 }
 
 /// promote 回傳：`moved`＝實際搬檔（false＝續跑收斂）；`warnings`＝best-effort 衍生物的失敗提示。

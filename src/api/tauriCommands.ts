@@ -41,6 +41,10 @@ export interface LearnResult {
   /** 被安全過濾擋下、未入列的 pending 投遞檔（N3；原本只印 stderr、UI 無感） */
   pendingSkipped: PendingSkipped[]
   candidateIds: string[]
+  /** 本次學習所用掃描的概要（不含 diff 全文） */
+  branch: string
+  diffStat: string
+  recentLog: string
 }
 
 /** 被安全過濾擋下的 pending 投遞檔摘要：僅檔名／通道／規則名稱，不含命中值 */
@@ -122,11 +126,11 @@ export interface SyncResult {
   blockedConflicts: ItemConflict[]
 }
 
-export interface FileDiffPreview {
+export interface SyncDiffPreview {
   filePath: string
-  currentContent: string | null
-  newContent: string
   isNewFile: boolean
+  /** 首字元為標記：+ 新增、- 刪除、空白為未變；其後為該行原文 */
+  lines: string[]
 }
 
 // ── 差異匯出 相關型別 ──────────────────────────────
@@ -335,11 +339,26 @@ export interface DistributeResult {
   invalidTargets: string[]
 }
 
+let revision = 0
+
+/** 技能庫異動序號：可能改變技能清單或分發狀態的操作，開始與結束時各遞增一次 */
+export const libraryRevision = () => revision
+
+/** 不論成敗都遞增：失敗的操作也可能已寫入一部分 */
+async function changesLibrary<T>(run: () => Promise<T>): Promise<T> {
+  revision++
+  try {
+    return await run()
+  } finally {
+    revision++
+  }
+}
+
 export const api = {
-  addProject: (path: string) => invoke<ProjectInfo>('add_project', { path }),
+  addProject: (path: string) => changesLibrary(() => invoke<ProjectInfo>('add_project', { path })),
   initProject: (projectId: string) => invoke<InitResult>('init_project', { projectId }),
   listProjects: () => invoke<ProjectInfo[]>('list_projects'),
-  removeProject: (projectId: string) => invoke<void>('remove_project', { projectId }),
+  removeProject: (projectId: string) => changesLibrary(() => invoke<void>('remove_project', { projectId })),
 
   scanProject: (projectId: string) => invoke<ScanResult>('scan_project', { projectId }),
   learnFromProject: (projectId: string) => invoke<LearnResult>('learn_from_project', { projectId }),
@@ -355,8 +374,8 @@ export const api = {
     invoke<number>('remove_greylist_entries', { projectId, keys }),
   updateReviewItem: (item: ReviewItem) => invoke<ReviewItem>('update_review_item', { item }),
 
-  syncAgentFiles: (projectId: string, force = false) => invoke<SyncResult>('sync_agent_files', { projectId, force }),
-  previewSyncDiff: (projectId: string) => invoke<FileDiffPreview[]>('preview_sync_diff', { projectId }),
+  syncAgentFiles: (projectId: string, force = false) => changesLibrary(() => invoke<SyncResult>('sync_agent_files', { projectId, force })),
+  previewSyncDiff: (projectId: string) => invoke<SyncDiffPreview[]>('preview_sync_diff', { projectId }),
   /** vault-first（Phase 3）：記憶庫資料源——直接掃 vault 三層記憶（唯一權威），不依賴佇列。 */
   listVaultMemories: () => invoke<ReviewItem[]>('list_vault_memories'),
   /** vault-first（Phase 3）：把一筆專案層記憶升級為跨專案共用（純 vault 檔案操作，以 vault id 定位）。 */
@@ -409,12 +428,12 @@ export const api = {
   // ── Vault 知識庫 ──────────────────────────────────
   getVaultConfig: () => invoke<VaultConfig>('get_vault_config'),
   getVaultStatus: () => invoke<VaultStatus>('get_vault_status'),
-  setVaultPath: (path: string) => invoke<VaultSetResult>('set_vault_path', { path }),
+  setVaultPath: (path: string) => changesLibrary(() => invoke<VaultSetResult>('set_vault_path', { path })),
   deployGlobalDoctrine: () => invoke<DeployResult>('deploy_global_doctrine'),
   distributeOutputStyles: () => invoke<OutputStyleDistributeResult>('distribute_output_styles'),
   vaultGitStatus: () => invoke<string>('vault_git_status'),
-  vaultGitPull: () => invoke<string>('vault_git_pull'),
-  vaultGitSync: (message?: string) => invoke<string>('vault_git_sync', { message: message ?? null }),
+  vaultGitPull: () => changesLibrary(() => invoke<string>('vault_git_pull')),
+  vaultGitSync: (message?: string) => changesLibrary(() => invoke<string>('vault_git_sync', { message: message ?? null })),
   initProjectVault: (projectId: string) => invoke<InitResult>('init_project_vault', { projectId }),
 
   // ── 知識匯入（Wiki）──────────────────────────────
@@ -427,7 +446,7 @@ export const api = {
   // ── 技能庫 ────────────────────────────────────────
   listLibrarySkills: () => invoke<LibrarySkill[]>('list_library_skills'),
   distributeSkillsSelective: (selections: { skillSlug: string; target: string }[]) =>
-    invoke<DistributeResult>('distribute_skills_selective', { selections }),
+    changesLibrary(() => invoke<DistributeResult>('distribute_skills_selective', { selections })),
   undistributeSkills: (selections: { skillSlug: string; target: string }[]) =>
-    invoke<UndistributeResult>('undistribute_skills', { selections }),
+    changesLibrary(() => invoke<UndistributeResult>('undistribute_skills', { selections })),
 }

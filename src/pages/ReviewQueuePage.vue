@@ -84,10 +84,11 @@
         <div class="mt-3">
           <div class="flex items-center gap-2 mb-3">
             <span class="text-xs text-muted">專案：</span>
-            <select v-model="glProjectId" class="input input-sm text-xs" @change="loadGreylist">
+            <select v-model="glProjectId" :disabled="glRemoving" class="input input-sm text-xs" @change="onGreylistProjectChange">
               <option v-for="p in glProjects" :key="p.id" :value="p.id">{{ p.name }}</option>
             </select>
           </div>
+          <div v-if="glNotice" class="text-xs mb-2" style="color: var(--c-warn, #b45309);">{{ glNotice }}</div>
           <div v-if="glError" class="text-xs mb-2" style="color: var(--c-warn, #b45309);">
             ⚠ 灰名單讀取失敗，靜音效果已暫停（該值會重新出卡）：{{ glError }}
           </div>
@@ -101,7 +102,7 @@
                 <template v-if="e.filePath">📄 {{ e.filePath }}｜</template>{{ e.ruleLabel }}｜{{ e.masked }}
               </span>
               <span class="text-muted opacity-60">{{ e.createdAt.slice(0, 10) }}</span>
-              <button class="btn btn-sm" :disabled="glLoading" @click="unmute(e)">解除</button>
+              <button class="btn btn-sm" :disabled="glLoading || glRemoving" @click="unmute(e)">解除</button>
             </div>
           </div>
         </div>
@@ -224,17 +225,32 @@ async function confirmMute(item: ReviewItem) {
 // ── 灰名單檢視/解除（adr-007 D5）────────────────────────
 const glProjects = ref<ProjectInfo[]>([])
 const glProjectId = ref('')
-const glEntries = ref<GreylistEntry[]>([])
+/** 讀取成功的清單與所屬專案；解除靜音的目標只認這裡 */
+const glList = ref<{ projectId: string; entries: GreylistEntry[] } | null>(null)
+const glEntries = computed(() => (glList.value?.projectId === glProjectId.value ? glList.value.entries : []))
 const glError = ref('')
 const glLoading = ref(false)
+const glRemoving = ref(false)
+/** 解除失敗，或切換專案後才回來的解除結果 */
+const glNotice = ref('')
+/** 清單的世代；較早的查詢回來時不得再更新畫面 */
+let glGeneration = 0
 
 async function onGreylistToggle(e: Event) {
   if (!(e.target as HTMLDetailsElement).open) return
+  glNotice.value = ''
   if (glProjects.value.length === 0) {
+    const current = ++glGeneration
+    glError.value = ''
+    glLoading.value = true
     try {
-      glProjects.value = await api.listProjects()
+      const projects = await api.listProjects()
+      if (current !== glGeneration) return
+      glProjects.value = projects
       if (!glProjectId.value && glProjects.value.length > 0) glProjectId.value = glProjects.value[0].id
     } catch (err: any) {
+      if (current !== glGeneration) return
+      glLoading.value = false
       glError.value = err?.message ?? String(err)
       return
     }
@@ -242,34 +258,48 @@ async function onGreylistToggle(e: Event) {
   await loadGreylist()
 }
 
+function onGreylistProjectChange() {
+  glNotice.value = ''
+  return loadGreylist()
+}
+
 async function loadGreylist() {
-  if (!glProjectId.value) return
-  glLoading.value = true
+  const projectId = glProjectId.value
+  const current = ++glGeneration
+  glList.value = null
   glError.value = ''
+  glLoading.value = !!projectId
+  if (!projectId) return
   try {
-    const data = await api.listBlockedGreylist(glProjectId.value)
-    glEntries.value = data.entries
+    const { entries } = await api.listBlockedGreylist(projectId)
+    if (current === glGeneration) glList.value = { projectId, entries }
   } catch (e: any) {
     // 讀取失敗＝靜音效果已暫停（產卡端 fail-open）：明確警示，不靜默顯示空清單
-    glEntries.value = []
-    glError.value = e?.message ?? String(e)
+    if (current === glGeneration) glError.value = e?.message ?? String(e)
   } finally {
-    glLoading.value = false
+    if (current === glGeneration) glLoading.value = false
   }
 }
 
 async function unmute(entry: GreylistEntry) {
-  glLoading.value = true
-  glError.value = ''
+  // 只解除目前清單上的項目；已換掉的舊清單不算
+  if (glLoading.value || glRemoving.value || !glList.value || !glEntries.value.includes(entry)) return
+  const { projectId } = glList.value
+  const name = glProjects.value.find((p) => p.id === projectId)?.name ?? projectId
+  glRemoving.value = true
+  glNotice.value = ''
   try {
-    await api.removeGreylistEntries(glProjectId.value, [
+    await api.removeGreylistEntries(projectId, [
       { filePath: entry.filePath, ruleLabel: entry.ruleLabel, valueDigest: entry.valueDigest },
     ])
-    await loadGreylist()
+    if (glProjectId.value !== projectId) glNotice.value = `「${name}」的靜音項已解除`
   } catch (e: any) {
-    glError.value = e?.message ?? String(e)
-    glLoading.value = false
+    glNotice.value = `「${name}」的靜音項解除失敗：${e?.message ?? e}`
+  } finally {
+    glRemoving.value = false
   }
+  // 成敗都重讀實況；切走再切回時，途中讀到的可能是解除前的清單
+  if (glProjectId.value === projectId) await loadGreylist()
 }
 
 /// 命中檔行判定：「📄 <path>」行回傳路徑，否則 null（格式由 learn_engine 產生、確定性）

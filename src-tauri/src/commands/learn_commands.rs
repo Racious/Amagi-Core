@@ -1,3 +1,4 @@
+use std::path::Path;
 use tauri::State;
 use crate::{AppError, AppState};
 use crate::models::sync::LearnResult;
@@ -8,15 +9,19 @@ pub async fn learn_from_project(
     project_id: String,
     state: State<'_, AppState>,
 ) -> Result<LearnResult, AppError> {
-    let data_dir = state.data_dir.clone();
-    let project = project_manager::get_project(&project_id, &data_dir)
+    learn(project_id, &state.data_dir)
+}
+
+/// 學習流程本體，與 Tauri 狀態分離以便測試。
+pub(crate) fn learn(project_id: String, data_dir: &Path) -> Result<LearnResult, AppError> {
+    let project = project_manager::get_project(&project_id, data_dir)
         .ok_or_else(|| AppError::ProjectNotFound(project_id.clone()))?;
 
     // ── 1. 從 git diff 產生候選（規則式）────────────────
     let scan = git_scanner::scan(&project_id, &project.path)?;
     // 灰名單（adr-007 D4）：vault 未設定、路徑不安全或檔案讀取失敗 → 一律空集合
     //（寧吵不漏——學習不因灰名單異常而失敗，只是已靜音項會重新出卡）。
-    let suppressed = vault_manager::get_vault_config(&data_dir)
+    let suppressed = vault_manager::get_vault_config(data_dir)
         .vault_path
         .and_then(|root| {
             let folder = project
@@ -38,7 +43,7 @@ pub async fn learn_from_project(
 
     // 規則式候選對佇列既有 Pending/Accepted 去重：重按「學習變更」冪等，
     // 不再重複入列相同記憶/Blocked/技能候選。
-    let existing = review_queue::list_items(&data_dir, Some(&project_id));
+    let existing = review_queue::list_items(data_dir, Some(&project_id));
     let mut candidates = learn_engine::dedup_against_queue(candidates, &existing);
 
     // ── 2. 從 .amagi/pending/ 撈取 Agent 寫入的技能草稿 ──
@@ -76,7 +81,7 @@ pub async fn learn_from_project(
     let ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
     let generated = candidates.len();
 
-    review_queue::add_items(&data_dir, candidates)?;
+    review_queue::add_items(data_dir, candidates)?;
 
     Ok(LearnResult {
         project_id,
@@ -86,5 +91,8 @@ pub async fn learn_from_project(
         pending_memory_count,
         pending_skipped,
         candidate_ids: ids,
+        branch: scan.branch,
+        diff_stat: scan.diff_stat,
+        recent_log: scan.recent_log,
     })
 }
