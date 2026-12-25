@@ -58,18 +58,7 @@ pub fn scan(project_id: &str, project_path: &str) -> Result<ScanResult, AppError
     let diff_stat = run_git(project_path, &["diff", "--stat"])
         .unwrap_or_default();
 
-    let diff_text_raw = run_git(project_path, &["diff"])
-        .unwrap_or_default();
-
-    let diff_text = if diff_text_raw.len() > MAX_DIFF_BYTES {
-        format!(
-            "{}\n\n... output truncated ({} bytes total)",
-            &diff_text_raw[..MAX_DIFF_BYTES],
-            diff_text_raw.len()
-        )
-    } else {
-        diff_text_raw
-    };
+    let diff_text = cap_diff(run_git(project_path, &["diff"]).unwrap_or_default());
 
     let recent_log = run_git(project_path, &["log", "-5", "--oneline"])
         .unwrap_or_default();
@@ -85,6 +74,18 @@ pub fn scan(project_id: &str, project_path: &str) -> Result<ScanResult, AppError
         recent_log,
         changed_files,
     })
+}
+
+/// 超過上限時只留不超限的最長完整字元前綴，並附總位元組數；未超限原樣傳回
+fn cap_diff(raw: String) -> String {
+    if raw.len() <= MAX_DIFF_BYTES {
+        return raw;
+    }
+    let mut cut = MAX_DIFF_BYTES;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n\n... output truncated ({} bytes total)", &raw[..cut], raw.len())
 }
 
 fn parse_changed_files(diff_stat: &str) -> Vec<String> {
@@ -163,6 +164,24 @@ mod tests {
         assert!(validate_rel_path("C:\\Windows").is_err());     // 磁碟機
         assert!(validate_rel_path("--output=x").is_err());      // 旗標注入
         assert!(validate_rel_path("a/../../b").is_err());       // 中段跳脫
+    }
+
+    #[test]
+    fn test_cap_diff_keeps_longest_complete_prefix() {
+        // 未超限：逐字不變
+        for s in [String::new(), "a".repeat(MAX_DIFF_BYTES - 1), "a".repeat(MAX_DIFF_BYTES), format!("{}中", "a".repeat(MAX_DIFF_BYTES - 3))] {
+            assert!(cap_diff(s.clone()) == s, "{} bytes 應原樣傳回", s.len());
+        }
+        // 超限：字元前有 kept 個位元組，字元跨越或緊接上限時整個捨去，剛好放得下則保留
+        for c in ["a", "é", "中", "😀"] {
+            for inside in 0..=c.len() {
+                let kept = MAX_DIFF_BYTES - inside;
+                let raw = format!("{}{c}尾", "a".repeat(kept));
+                let prefix = if inside == c.len() { kept + inside } else { kept };
+                let expected = format!("{}\n\n... output truncated ({} bytes total)", &raw[..prefix], raw.len());
+                assert!(cap_diff(raw) == expected, "{c} 有 {inside} 個位元組在上限內");
+            }
+        }
     }
 
     #[test]

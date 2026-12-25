@@ -668,6 +668,13 @@ mod tests {
     }
 }
 
+/// 專案是否已初始化，依目前檔案判定（專案清單內存的旗標不更新，不可用）。
+/// 以 init 專屬產物 config.json 判定；agent 可能先自建 .amagi/pending/ 草稿，
+/// 只看 .amagi/ 目錄會誤判已初始化（init_project 本身冪等，重跑安全）
+pub fn is_initialized(project_path: &str) -> bool {
+    Path::new(project_path).join(".amagi").join("config.json").is_file()
+}
+
 pub fn get_project_info(project: &Project) -> ProjectInfo {
     let branch = crate::utils::proc::command("git")
         .args(["branch", "--show-current"])
@@ -684,9 +691,7 @@ pub fn get_project_info(project: &Project) -> ProjectInfo {
         path: project.path.clone(),
         is_git_repo: fs_utils::is_git_repo(&project.path),
         current_branch: branch,
-        // 以 init 專屬產物 config.json 判定；agent 可能先自建 .amagi/pending/ 草稿，
-        // 只看 .amagi/ 目錄會誤判已初始化（init_project 本身冪等，重跑安全）
-        initialized: Path::new(&project.path).join(".amagi").join("config.json").is_file(),
+        initialized: is_initialized(&project.path),
         pending_review_count: 0,
         vault_folder: project.vault_folder.clone()
             .or_else(|| Some(crate::core::agent_exporter::project_vault_folder(&project.path))),

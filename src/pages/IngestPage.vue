@@ -13,20 +13,20 @@
       <div class="grid grid-cols-2 gap-3 mb-3">
         <label class="block">
           <span class="text-xs text-muted">專案</span>
-          <select v-model="form.projectId" :class="inputClass" :style="inputStyle" @change="onProjectChange">
+          <select v-model="form.projectId" :disabled="importing" :class="inputClass" :style="inputStyle" @change="onProjectChange">
             <option value="">（不指定 / general·shared）</option>
             <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </label>
         <label class="block">
           <span class="text-xs text-muted">歸層</span>
-          <select v-model="form.layer" :class="inputClass" :style="inputStyle">
+          <select v-model="form.layer" :disabled="importing" :class="inputClass" :style="inputStyle">
             <option v-for="l in layerOptions" :key="l.value" :value="l.value">{{ l.label }}</option>
           </select>
         </label>
         <label class="block">
           <span class="text-xs text-muted">型別</span>
-          <select v-model="form.pageType" :class="inputClass" :style="inputStyle">
+          <select v-model="form.pageType" :disabled="importing" :class="inputClass" :style="inputStyle">
             <option v-for="t in pageTypes" :key="t" :value="t">{{ t }}</option>
           </select>
         </label>
@@ -42,7 +42,7 @@
       </label>
       <div class="flex gap-2">
         <button class="btn btn-primary btn-sm" :disabled="busy || !form.title.trim()" @click="createDraft">
-          {{ busy ? '建立中…' : '建立草稿' }}
+          {{ busy && !importing ? '建立中…' : '建立草稿' }}
         </button>
         <button class="btn btn-ghost btn-sm" :disabled="busy" @click="importFromFile">
           從檔案匯入…
@@ -85,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { api, type ProjectInfo, type ReviewItem } from '../api/tauriCommands'
 
@@ -95,6 +95,9 @@ const inputStyle = 'background: var(--c-surface-2);'
 const projects = ref<ProjectInfo[]>([])
 const items = ref<ReviewItem[]>([])
 const busy = ref(false)
+/** 從檔案匯入進行中（含等待選檔）：目標欄位鎖定 */
+const importing = ref(false)
+let left = false
 const error = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
 
@@ -138,49 +141,73 @@ async function refresh() {
   } catch (e: any) { error.value = e?.message ?? String(e) }
 }
 
-async function createDraft() {
+type IngestForm = typeof form.value
+
+function isSameForm(sent: IngestForm) {
+  return (Object.keys(sent) as (keyof IngestForm)[]).every((key) => form.value[key] === sent[key])
+}
+
+/** 專案與歸層都還在選項內；清單更新後可能已不在 */
+function hasValidTarget() {
+  return (!form.value.projectId || !!selectedProject.value)
+    && layerOptions.value.some((l) => l.value === form.value.layer)
+}
+
+/** 可以開始新操作：沒有進行中的操作，且目標有效 */
+function canSubmit() {
+  if (busy.value) return false
   clearMsg()
+  if (hasValidTarget()) return true
+  error.value = '目前的專案或歸層已不存在，請重新選擇專案與歸層。'
+  return false
+}
+
+async function createDraft() {
+  if (!canSubmit()) return
   busy.value = true
+  const sent = { ...form.value }
   try {
-    await api.ingestWikiPage({
-      projectId: form.value.projectId,
-      layer: form.value.layer,
-      pageType: form.value.pageType,
-      title: form.value.title,
-      content: form.value.content,
-    })
-    successMsg.value = `已建立草稿「${form.value.title}」，待審核。`
-    form.value.title = ''
-    form.value.content = ''
+    await api.ingestWikiPage(sent)
+    successMsg.value = `已建立草稿「${sent.title}」，待審核。`
+    // 等待期間改過任一欄，就是下一份草稿的輸入，整份保留
+    if (isSameForm(sent)) {
+      form.value.title = ''
+      form.value.content = ''
+    }
     await refresh()
   } catch (e: any) { error.value = e?.message ?? String(e) }
   finally { busy.value = false }
 }
 
 async function importFromFile() {
-  clearMsg()
-  const picked = await open({
-    directory: false,
-    multiple: false,
-    title: '選擇要匯入的檔案',
-    filters: [{ name: 'Markdown / 文字', extensions: ['md', 'markdown', 'txt'] }],
-  })
-  if (typeof picked !== 'string') return
+  if (!canSubmit()) return
   busy.value = true
+  importing.value = true
+  const { projectId, layer, pageType } = form.value
   try {
-    const item = await api.ingestWikiFromFile({
-      projectId: form.value.projectId,
-      layer: form.value.layer,
-      pageType: form.value.pageType,
-      filePath: picked,
+    const picked = await open({
+      directory: false,
+      multiple: false,
+      title: '選擇要匯入的檔案',
+      filters: [{ name: 'Markdown / 文字', extensions: ['md', 'markdown', 'txt'] }],
     })
+    if (typeof picked !== 'string') return
+    // 選檔期間專案可能已移除或改了知識資料夾，以目前的清單核對
+    if (projectId) projects.value = await api.listProjects()
+    if (left) return
+    if (!hasValidTarget() || !isSameForm({ ...form.value, projectId, layer, pageType })) {
+      error.value = '選檔期間匯入目標已變更或失效，檔案未匯入。請確認目標後重新選擇檔案。'
+      return
+    }
+    const item = await api.ingestWikiFromFile({ projectId, layer, pageType, filePath: picked })
     successMsg.value = `已從檔案建立草稿「${item.title}」，原始來源已存入 sources/。`
     await refresh()
   } catch (e: any) { error.value = e?.message ?? String(e) }
-  finally { busy.value = false }
+  finally { busy.value = false; importing.value = false }
 }
 
 async function scanClips() {
+  if (busy.value) return
   clearMsg()
   busy.value = true
   try {
@@ -192,6 +219,7 @@ async function scanClips() {
 }
 
 async function acceptWrite(id: string) {
+  if (busy.value) return
   clearMsg()
   busy.value = true
   try {
@@ -204,6 +232,7 @@ async function acceptWrite(id: string) {
 }
 
 async function ignoreItem(id: string) {
+  if (busy.value) return
   clearMsg()
   busy.value = true
   try {
@@ -212,6 +241,9 @@ async function ignoreItem(id: string) {
   } catch (e: any) { error.value = e?.message ?? String(e) }
   finally { busy.value = false }
 }
+
+// 離開後才選好檔案：表單已不在，不匯入
+onUnmounted(() => { left = true })
 
 onMounted(async () => {
   try { projects.value = await api.listProjects() } catch { /* 非 Tauri 環境 */ }

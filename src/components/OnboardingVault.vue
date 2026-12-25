@@ -10,10 +10,10 @@
       <!-- 步驟一：選資料夾 -->
       <template v-if="!done">
         <div class="flex items-center gap-3 flex-wrap">
-          <button class="btn btn-primary btn-sm" :disabled="busy" @click="chooseVault">
-            {{ busy ? '套用中…' : '選擇 vault 資料夾' }}
+          <button class="btn btn-primary btn-sm" :disabled="!!configTask" @click="chooseVault">
+            {{ configTask === 'vault' ? '套用中…' : '選擇 vault 資料夾' }}
           </button>
-          <button class="btn btn-ghost btn-sm" :disabled="busy" @click="$emit('skip')">稍後再說</button>
+          <button class="btn btn-ghost btn-sm" :disabled="!!configTask" @click="$emit('skip')">稍後再說</button>
         </div>
         <p v-if="warn" class="text-xs mt-3" style="color: var(--c-danger, #c0392b);">{{ warn }}</p>
         <p class="text-xs text-muted mt-3">
@@ -48,9 +48,10 @@
             部署會「整檔覆蓋」本機 <code>~/.claude/CLAUDE.md</code>、<code>~/.codex/AGENTS.md</code>
             （首次留 .predeploy.bak、每次留 .bak，可還原），讓本機 AI 依知識庫統一規範運作。每台機器做一次。
           </p>
+          <p class="text-xs mb-2 break-all">來源：{{ vaultPath }}</p>
           <div v-if="!doctrineDone" class="flex items-center gap-3 flex-wrap">
-            <button class="btn btn-primary btn-sm" :disabled="deployingDoctrine" @click="deployDoctrine">
-              {{ deployingDoctrine ? '部署中…' : '部署全域 doctrine' }}
+            <button class="btn btn-primary btn-sm" :disabled="!!configTask" @click="deployDoctrine">
+              {{ configTask === 'deploy' ? '部署中…' : '部署全域 doctrine' }}
             </button>
             <span class="text-xs text-muted">可略過，日後在「設定 → 知識庫」再部署。</span>
           </div>
@@ -82,8 +83,8 @@
           </p>
         </div>
 
-        <button class="btn btn-primary btn-sm" :disabled="distributing || deployingDoctrine" @click="$emit('done')">
-          {{ distributing || deployingDoctrine ? '完成後開始使用' : '開始使用' }}
+        <button class="btn btn-primary btn-sm" :disabled="distributing || !!configTask" @click="$emit('done')">
+          {{ distributing || configTask ? '完成後開始使用' : '開始使用' }}
         </button>
       </template>
     </div>
@@ -93,13 +94,12 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { api, type LibrarySkill } from '../api/tauriCommands'
+import { api, configTask, runConfigTask, type LibrarySkill } from '../api/tauriCommands'
 import { useSkillStore } from '../stores/skillStore'
 
 defineEmits<{ done: []; skip: [] }>()
 
 const skillStore = useSkillStore()
-const busy = ref(false)
 const done = ref(false)
 const warn = ref('')
 const vaultPath = ref<string | null>(null)
@@ -107,7 +107,6 @@ const isGitRepo = ref(false)
 
 // 全域 doctrine 部署引導（步驟三；偵測到 vault 內有源檔時才顯示）
 const hasDoctrineSource = ref(false)
-const deployingDoctrine = ref(false)
 const doctrineDone = ref(false)
 const doctrineMsg = ref('')
 const doctrineErr = ref('')
@@ -120,9 +119,8 @@ const distributeDone = ref(false)
 const distributeMsg = ref('')
 const distributeErr = ref('')
 
-async function chooseVault() {
+const chooseVault = () => runConfigTask('vault', async () => {
   warn.value = ''
-  busy.value = true
   try {
     // open 也納入 try：dialog plugin reject 時才會顯示提示，不致無聲中斷
     const picked = await open({ directory: true, multiple: false, title: '選擇 vault 資料夾' })
@@ -145,28 +143,27 @@ async function chooseVault() {
     done.value = true
   } catch (e: any) {
     warn.value = `設定失敗：${e?.message ?? e}`
-  } finally {
-    busy.value = false
   }
-}
+})
 
 // 部署全域 doctrine：整檔覆蓋本機 ~/.claude/CLAUDE.md、~/.codex/AGENTS.md（後端 fail-closed＋備份＋原子寫入）。
 // onboarding 為新機主要場景（④）；可略過，日後可到設定頁再部署。失敗不擋流程、訊息如實區分。
-async function deployDoctrine() {
+const deployDoctrine = () => runConfigTask('deploy', async () => {
+  const source = vaultPath.value
+  if (!source) return
   doctrineErr.value = ''
-  deployingDoctrine.value = true
   try {
-    const r = await api.deployGlobalDoctrine()
+    const r = await api.deployGlobalDoctrine(source)
     doctrineMsg.value = `✓ 已部署全域 doctrine 到 ~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md`
       + (r.backupMade ? '（原始版存於 .predeploy.bak、前一版存於 .bak，可還原）' : '') + '。'
     doctrineDone.value = true
     if (r.warnings.length) doctrineErr.value = r.warnings.join('\n')
   } catch (e: any) {
     doctrineErr.value = `部署失敗（未寫入）：${e?.message ?? e}`
-  } finally {
-    deployingDoctrine.value = false
+    // 可能因來源已變更被拒：改標目前來源，供使用者核對後重試
+    vaultPath.value = await api.getVaultConfig().then((c) => c.vaultPath, () => source)
   }
-}
+})
 
 // 把知識庫所有技能分發到本機全域（所有技能 × global），複用選擇性分發指令。
 async function distributeAll() {

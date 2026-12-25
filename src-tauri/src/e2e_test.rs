@@ -846,6 +846,212 @@ fn learn_returns_summary_from_its_single_scan() {
     assert!(matches!(learn("不存在".into(), &sb.data_dir), Err(crate::AppError::ProjectNotFound(_))));
 }
 
+/// 超過上限的 diff 截在字元中間時，掃描須完成並保留最長的完整前綴。
+/// 逐次多墊一個 ASCII 位元組，使上限輪流落在字元邊界與每個內部切點，不需假設 diff 表頭長度。
+#[test]
+fn scan_truncates_large_diff_at_char_boundary() {
+    use crate::core::git_scanner;
+    const MAX: usize = 512 * 1024;
+    let sb = Sandbox::new("scan-truncate");
+    git_init(&sb);
+    for c in ['中', '😀'] {
+        let mut cuts = std::collections::BTreeSet::new();
+        for pad in 0..c.len_utf8() {
+            let line = format!("{}{}\n", "a".repeat(pad), c.to_string().repeat(MAX / c.len_utf8() + 100));
+            std::fs::write(sb.repo.join("中文.txt"), line).unwrap();
+            let raw = std::process::Command::new("git").arg("diff").current_dir(&sb.repo).output().unwrap().stdout;
+            let keep = std::str::from_utf8(&raw[..MAX]).map_or_else(|e| e.valid_up_to(), str::len);
+            cuts.insert(MAX - keep);
+
+            let scan = git_scanner::scan("p", &sb.repo_str()).unwrap();
+            let expected = format!("{}\n\n... output truncated ({} bytes total)", std::str::from_utf8(&raw[..keep]).unwrap(), raw.len());
+            assert!(scan.diff_text == expected, "{c} 墊 {pad}：前綴或提示不符");
+            assert_eq!(scan.branch, "主線");
+        }
+        assert_eq!(cuts, (0..c.len_utf8()).collect(), "{c} 的每個切點都須測到");
+    }
+}
+
+/// 目錄下每個檔案與子目錄（相對路徑、內容；目錄的內容為 None）
+fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let content = path.is_file().then(|| std::fs::read(&path).unwrap());
+            if content.is_none() {
+                walk(root, &path, out);
+            }
+            out.insert(path.strip_prefix(root).unwrap().to_path_buf(), content);
+        }
+    }
+    let mut out = Default::default();
+    walk(root, root, &mut out);
+    out
+}
+
+use crate::commands::bridge_commands as bridge;
+
+/// 三種寫入都須被拒，且專案目錄逐檔不變
+fn assert_bridge_rejects(sb: &Sandbox, id: &str, expected: &str, case: &str) {
+    let before = snapshot(&sb.repo);
+    let results = [
+        ("開始", bridge::start(id, "feature-dev", "任務", &sb.data_dir).map(drop)),
+        ("推進", bridge::advance(id, &sb.data_dir).map(drop)),
+        ("中止", bridge::cancel(id, &sb.data_dir)),
+    ];
+    assert!(snapshot(&sb.repo) == before, "{case}：專案目錄被改動");
+    for (action, result) in results {
+        let message = result.expect_err(&format!("{case}：{action}應被拒")).to_string();
+        assert!(message.contains(expected), "{case}：{action}的錯誤為「{message}」");
+    }
+}
+
+#[test]
+fn bridge_writes_require_config_file_of_initialized_project() {
+    const REJECTED: &str = "尚未初始化";
+    let sb = Sandbox::new("bridge-init");
+    let id = project_manager::add_project(&sb.repo_str(), &sb.data_dir).unwrap().id;
+    let config = sb.repo.join(".amagi/config.json");
+    let store = sb.data_dir.join("projects.json");
+    // 專案清單裡的旗標與實際檔案無關，兩種值都試
+    let set_flag = |value: bool| {
+        let mut data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        data["projects"][0]["initialized"] = value.into();
+        std::fs::write(&store, data.to_string()).unwrap();
+        assert_eq!(project_manager::get_project(&id, &sb.data_dir).unwrap().initialized, value);
+    };
+    let rejects = |case: &str| {
+        for flag in [false, true] {
+            set_flag(flag);
+            assert_bridge_rejects(&sb, &id, REJECTED, &format!("{case}（旗標 {flag}）"));
+        }
+    };
+
+    rejects("沒有 .amagi");
+    std::fs::create_dir_all(sb.repo.join(".amagi/pending")).unwrap();
+    std::fs::write(sb.repo.join(".amagi/pending/skill-x.md"), "草稿").unwrap();
+    rejects("只有 pending");
+    std::fs::create_dir_all(&config).unwrap();
+    rejects("config.json 是目錄");
+    std::fs::remove_dir(&config).unwrap();
+
+    // 有 config.json 即可用，即使旗標為 false
+    std::fs::write(&config, "{}").unwrap();
+    set_flag(false);
+    assert_eq!(bridge::get(&id, &sb.data_dir).unwrap().map(|r| r.id), None);
+    let run = bridge::start(&id, "feature-dev", "任務", &sb.data_dir).unwrap();
+    std::fs::write(sb.repo.join(".amagi/state/result.md"), "第一步結果").unwrap();
+    assert_eq!(bridge::advance(&id, &sb.data_dir).unwrap().current_step, 1);
+
+    // 查詢後 config.json 才被移除：既有流程檔逐檔不變，查詢語意不變
+    std::fs::write(sb.repo.join(".amagi/state/result.md"), "第二步結果").unwrap();
+    assert!(bridge::get(&id, &sb.data_dir).unwrap().is_some());
+    std::fs::remove_file(&config).unwrap();
+    for file in ["result.md", "bridge-run.json", "next-step.md"] {
+        assert!(sb.exists(&format!(".amagi/state/{file}")), "{file}");
+    }
+    rejects("流程進行中移除 config.json");
+    assert_eq!(bridge::get(&id, &sb.data_dir).unwrap().map(|r| r.id), Some(run.id));
+
+    // 補回後可中止
+    std::fs::write(&config, "{}").unwrap();
+    bridge::cancel(&id, &sb.data_dir).unwrap();
+    assert_eq!(bridge::get(&id, &sb.data_dir).unwrap().unwrap().status, crate::models::bridge::BridgeRunStatus::Cancelled);
+    assert!(!sb.exists(".amagi/state/next-step.md"));
+}
+
+#[test]
+fn bridge_keeps_unknown_project_and_vault_guards() {
+    let sb = Sandbox::new("bridge-guard");
+    assert_bridge_rejects(&sb, "不存在", "找不到專案", "未註冊");
+    assert!(matches!(bridge::get("不存在", &sb.data_dir), Err(crate::AppError::ProjectNotFound(_))));
+
+    // 專案在知識庫內：即使已初始化仍拒絕
+    let id = project_manager::add_project(&sb.repo_str(), &sb.data_dir).unwrap().id;
+    std::fs::create_dir_all(sb.repo.join(".amagi")).unwrap();
+    std::fs::write(sb.repo.join(".amagi/config.json"), "{}").unwrap();
+    let vault = sb.repo.parent().unwrap().to_string_lossy().to_string();
+    json_store::write_json(&sb.data_dir.join("vault.json"), &VaultConfig { vault_path: Some(vault), pointer_written: true }).unwrap();
+    assert_bridge_rejects(&sb, &id, "知識庫", "位於 vault 內");
+}
+
+/// 部署 doctrine 與分發 output styles：確認時的來源與目前設定不符即拒絕，目的地與備份皆不動
+#[test]
+fn global_writes_use_only_the_confirmed_vault() {
+    use crate::commands::vault_commands::distribute_from_confirmed_vault;
+    let sb = Sandbox::new("confirmed-vault");
+    let base = sb.repo.parent().unwrap();
+    let make_vault = |name: &str| {
+        let vault = base.join(name);
+        std::fs::create_dir_all(vault.join("general/_meta")).unwrap();
+        std::fs::create_dir_all(vault.join("_output-styles")).unwrap();
+        std::fs::write(vault.join("general/_meta/global-agent-config.md"), format!(
+            "<!-- AMAGI-DOCTRINE:BEGIN -->\n# T\n來源 {name}\n<!-- AMAGI-VAULT:BEGIN (Amagi Core 管理，勿手改) -->\n<!-- AMAGI-VAULT:END -->\n<!-- AMAGI-DOCTRINE:END -->"
+        )).unwrap();
+        std::fs::write(vault.join("_output-styles/s.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        vault.to_string_lossy().to_string()
+    };
+    let (a, b) = (make_vault("甲庫"), make_vault("乙庫"));
+    let configure = |vault_path: Option<&String>| json_store::write_json(
+        &sb.data_dir.join("vault.json"), &VaultConfig { vault_path: vault_path.cloned(), pointer_written: true }).unwrap();
+
+    // 假的全域目的地，已有舊內容
+    let home = base.join("home");
+    let (claude, codex, styles, settings) = (home.join("CLAUDE.md"), home.join("AGENTS.md"), home.join("styles"), home.join("settings.json"));
+    std::fs::create_dir_all(&styles).unwrap();
+    for file in [&claude, &codex, &styles.join("s.md")] {
+        std::fs::write(file, "原內容").unwrap();
+    }
+    std::fs::write(&settings, "{\"theme\":\"dark\"}").unwrap();
+    let deploy = |expected: Option<&str>| vault_manager::deploy_from_confirmed_vault(expected, &sb.data_dir, &claude, &codex);
+    let distribute = |expected: Option<&str>| distribute_from_confirmed_vault(expected, &sb.data_dir, &styles, &settings);
+
+    // 拒絕原因也要對：空來源會被當成工作目錄，之後找不到檔案的錯誤不算來源檢查
+    const UNSET: &str = "尚未設定 vault 路徑";
+    const CHANGED: &str = "知識庫來源與確認時不同";
+    let near = format!("{a}/");
+    let (empty, blank) = (String::new(), " \t\u{3000}".to_string());
+    let mut wrong = Vec::new();
+    for (case, configured, expected, reason) in [
+        ("確認甲後改成乙", Some(&b), Some(a.as_str()), CHANGED),
+        ("未帶來源", Some(&a), None, CHANGED),
+        ("確認為空字串", Some(&a), Some(""), CHANGED),
+        ("確認為空白", Some(&a), Some(blank.as_str()), CHANGED),
+        ("寫法不同", Some(&a), Some(near.as_str()), CHANGED),
+        ("設定被清除", None, Some(a.as_str()), UNSET),
+        ("都沒有", None, None, UNSET),
+        ("設定與確認同為空字串", Some(&empty), Some(""), UNSET),
+        ("設定與確認同為空白", Some(&blank), Some(blank.as_str()), UNSET),
+        ("設定為空字串、確認甲", Some(&empty), Some(a.as_str()), UNSET),
+        ("設定為空白、未帶來源", Some(&blank), None, UNSET),
+    ] {
+        configure(configured);
+        let before = snapshot(base);
+        for (action, result) in [("部署", deploy(expected).map(drop)), ("分發", distribute(expected).map(drop))] {
+            if !matches!(&result, Err(crate::AppError::InvalidPath(m)) if m.starts_with(reason)) {
+                wrong.push(format!("{case}／{action}：{result:?}"));
+            }
+        }
+        assert!(snapshot(base) == before, "{case}：目的地、備份、設定或來源被改動");
+    }
+    assert!(wrong.is_empty(), "未在來源檢查以正確原因拒絕：{wrong:#?}");
+
+    // 相符：各用該來源，備份與設定保護照舊
+    for (vault, name, previous) in [(&a, "甲庫", "原內容"), (&b, "乙庫", "來源 甲庫")] {
+        configure(Some(vault));
+        assert!(deploy(Some(vault)).unwrap().backup_made);
+        assert_eq!(distribute(Some(vault)).unwrap().distributed, [name]);
+        for file in [&claude, &codex] {
+            assert!(std::fs::read_to_string(file).unwrap().contains(&format!("來源 {name}")));
+            assert!(std::fs::read_to_string(file.with_extension("md.bak")).unwrap().contains(previous));
+            assert_eq!(std::fs::read_to_string(file.with_extension("md.predeploy.bak")).unwrap(), "原內容");
+        }
+        assert!(std::fs::read_to_string(styles.join("s.md")).unwrap().contains(name));
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!((&saved["theme"], &saved["outputStyle"]), (&"dark".into(), &"天城".into()));
+    }
+}
+
 #[test]
 fn preview_lists_only_changed_files_and_empties_after_sync() {
     use crate::commands::sync_commands::changed_sync_previews;

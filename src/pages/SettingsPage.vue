@@ -91,8 +91,8 @@
         <span class="text-fg break-all">{{ vaultPath || '（未設定）' }}</span>
       </div>
       <div class="flex items-center gap-3 flex-wrap">
-        <button class="btn btn-primary btn-sm" :disabled="vaultBusy || deployBusy" @click="chooseVault">
-          {{ vaultBusy ? '套用中…' : '選擇 vault 資料夾並套用' }}
+        <button class="btn btn-primary btn-sm" :disabled="!!configTask" @click="chooseVault">
+          {{ configTask === 'vault' ? '套用中…' : '選擇 vault 資料夾並套用' }}
         </button>
         <button class="btn btn-ghost btn-sm" :disabled="gitBusy || !vaultPath" @click="gitPull">Pull</button>
         <button class="btn btn-ghost btn-sm" :disabled="gitBusy || !vaultPath" @click="gitSync">提交並推送</button>
@@ -103,8 +103,8 @@
           同步全域 doctrine：把 vault 的 <code>general/_meta/global-agent-config.md</code>（人格／Git／工作流）
           <strong>整檔覆蓋</strong>本機 ~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md（首次保留原始 <code>.predeploy.bak</code>、每次留 <code>.bak</code>）。跨機只需 pull vault 後按此。
         </p>
-        <button class="btn btn-primary btn-sm" :disabled="deployBusy || !vaultPath" @click="deployDoctrine">
-          {{ deployBusy ? '部署中…' : '同步全域 doctrine' }}
+        <button class="btn btn-primary btn-sm" :disabled="!!configTask || !vaultPath" @click="deployDoctrine">
+          {{ configTask === 'deploy' ? '部署中…' : '同步全域 doctrine' }}
         </button>
       </div>
       <p v-if="vaultMsg" class="text-xs mt-2 whitespace-pre-line break-all" style="color: var(--c-accent);">{{ vaultMsg }}</p>
@@ -120,8 +120,8 @@
         <code>~/.claude/output-styles/</code>；若 <code>~/.claude/settings.json</code> 尚未設定
         <code>outputStyle</code>，自動補預設「天城」（已有值則一位元組不動）。開全新視窗生效。
       </p>
-      <button class="btn btn-primary btn-sm" :disabled="styleBusy || !vaultPath" @click="distributeStyles">
-        {{ styleBusy ? '分發中…' : '分發 output styles' }}
+      <button class="btn btn-primary btn-sm" :disabled="!!configTask || !vaultPath" @click="distributeStyles">
+        {{ configTask === 'styles' ? '分發中…' : '分發 output styles' }}
       </button>
       <p v-if="styleMsg" class="text-xs mt-2 whitespace-pre-line break-all" style="color: var(--c-accent);">{{ styleMsg }}</p>
       <p v-if="styleWarn" class="text-xs mt-2 whitespace-pre-line" style="color: var(--c-warn, #b45309);">{{ styleWarn }}</p>
@@ -163,13 +163,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { getVersion } from '@tauri-apps/api/app'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTheme, THEMES } from '../composables/useTheme'
 import { useUpdater } from '../composables/useUpdater'
 import { open, ask } from '@tauri-apps/plugin-dialog'
-import { api } from '../api/tauriCommands'
+import { api, configTask, runConfigTask } from '../api/tauriCommands'
 
 const settingsStore = useSettingsStore()
 const { pref, set } = useTheme()
@@ -179,21 +179,24 @@ const appVersion = ref('—')
 
 // ── Vault 知識庫設定 ──────────────────────────────
 const vaultPath = ref<string | null>(null)
-const vaultBusy = ref(false)
 const vaultMsg = ref('')
 const vaultWarn = ref('')
 
+let vaultLoads = 0
 async function loadVault() {
+  const current = ++vaultLoads
   try {
     const cfg = await api.getVaultConfig()
-    vaultPath.value = cfg.vaultPath
+    if (current === vaultLoads) vaultPath.value = cfg.vaultPath
   } catch { /* 非 Tauri 環境 */ }
 }
 
-async function chooseVault() {
+// 操作結束後重讀：可能由先前開啟的頁面完成，或因來源已變更被拒
+watch(configTask, (task) => { if (!task) void loadVault() })
+
+const chooseVault = () => runConfigTask('vault', async () => {
   vaultMsg.value = ''
   vaultWarn.value = ''
-  vaultBusy.value = true
   try {
     // open 也納入 try：dialog plugin reject 時才會顯示提示，不致無聲中斷（與 OnboardingVault 一致）
     const picked = await open({ directory: true, multiple: false, title: '選擇 vault 資料夾' })
@@ -208,39 +211,30 @@ async function chooseVault() {
     // 步驟5 自動化（A 案）：偵測到 vault 內有全域 doctrine 源檔時，提議順手部署，
     // 省去手動再按「同步全域」一步。破壞性整檔覆蓋，仍以確認對話把關、老爺可婉拒。
     if (r.hasDoctrineSource) {
-      const go = await ask(
-        '偵測到此 vault 內有全域 doctrine（general/_meta/global-agent-config.md）。\n'
-          + '要現在「整檔覆蓋」部署到 ~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md 嗎？\n'
-          + '（首次保留 .predeploy.bak、每次留 .bak，可還原；亦可稍後手動按「同步全域 doctrine」）',
-        { title: '一併部署全域 doctrine？', kind: 'info' }
-      )
-      if (go) {
-        // 獨立 try/catch（r1 低風險）：vault 已設定成功，失敗的僅是後續一併部署，
-        // 訊息須如實區分，不可落入外層 catch 誤報「設定失敗」。
-        // 期間設 deployBusy 防止手動「同步全域」按鈕重入同一破壞性覆寫流程。
-        deployBusy.value = true
-        try {
-          await applyDoctrineDeploy()
-        } catch (e: any) {
-          vaultWarn.value = `vault 已設定，但一併部署全域 doctrine 失敗（未寫入）：${e?.message ?? e}`
-        } finally {
-          deployBusy.value = false
-        }
+      // 獨立 try/catch（r1 低風險）：vault 已設定成功，失敗的僅是後續的確認或部署，
+      // 訊息須如實區分，不可落入外層 catch 誤報「設定失敗」。
+      try {
+        const go = await ask(
+          '偵測到此 vault 內有全域 doctrine（general/_meta/global-agent-config.md）。\n'
+            + `來源：${r.vaultPath}\n`
+            + '要現在「整檔覆蓋」部署到 ~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md 嗎？\n'
+            + '（首次保留 .predeploy.bak、每次留 .bak，可還原；亦可稍後手動按「同步全域 doctrine」）',
+          { title: '一併部署全域 doctrine？', kind: 'info' }
+        )
+        if (go) await applyDoctrineDeploy(r.vaultPath)
+      } catch (e: any) {
+        vaultWarn.value = `vault 已設定，但一併部署全域 doctrine 失敗（未寫入）：${e?.message ?? e}`
       }
     }
   } catch (e: any) {
     vaultWarn.value = `設定失敗：${e?.message ?? e}`
-  } finally {
-    vaultBusy.value = false
   }
-}
+})
 
 // ── 步驟5：同步全域 doctrine（整檔部署）──────────────
-const deployBusy = ref(false)
-
-/** 實際呼叫部署並更新訊息（不含確認對話）；供手動鈕與設路徑後自動提議共用。 */
-async function applyDoctrineDeploy() {
-  const r = await api.deployGlobalDoctrine()
+/** 實際呼叫部署並更新訊息（不含確認對話）；source 為確認時標明的來源。供手動鈕與設路徑後自動提議共用。 */
+async function applyDoctrineDeploy(source: string) {
+  const r = await api.deployGlobalDoctrine(source)
   // 累加不覆蓋：自動部署路徑上，vault 設定結果（受管區塊/備份）須與部署結果並陳
   const msg = `已部署全域 doctrine：\n・${r.claudePath}\n・${r.codexPath}`
     + (r.backupMade ? '\n（首次原始版存於 <檔>.predeploy.bak、前一版存於 <檔>.bak，可還原）' : '')
@@ -251,26 +245,23 @@ async function applyDoctrineDeploy() {
   }
 }
 
-async function deployDoctrine() {
+const deployDoctrine = () => runConfigTask('deploy', async () => {
+  const source = vaultPath.value
+  if (!source) return
   vaultMsg.value = ''
   vaultWarn.value = ''
-  const ok = await ask(
-    '將用 vault 的 global-agent-config.md「整檔覆蓋」~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md。\n首次保留 .predeploy.bak、每次留 .bak，可還原。確定部署？',
-    { title: '同步全域 doctrine', kind: 'warning' }
-  )
-  if (!ok) return
-  deployBusy.value = true
   try {
-    await applyDoctrineDeploy()
+    const ok = await ask(
+      `將用 vault 的 global-agent-config.md「整檔覆蓋」~/.claude/CLAUDE.md 與 ~/.codex/AGENTS.md。\n來源：${source}\n首次保留 .predeploy.bak、每次留 .bak，可還原。確定部署？`,
+      { title: '同步全域 doctrine', kind: 'warning' }
+    )
+    if (ok) await applyDoctrineDeploy(source)
   } catch (e: any) {
     vaultWarn.value = `部署失敗（未寫入）：${e?.message ?? e}`
-  } finally {
-    deployBusy.value = false
   }
-}
+})
 
 // ── Output Style 分發（A-3）────────────────────────
-const styleBusy = ref(false)
 const styleMsg = ref('')
 const styleWarn = ref('')
 
@@ -285,18 +276,20 @@ function settingsActionText(a: import('../api/tauriCommands').OutputStyleSetting
   }
 }
 
-async function distributeStyles() {
+const distributeStyles = () => runConfigTask('styles', async () => {
+  const source = vaultPath.value
+  if (!source) return
   styleMsg.value = ''
   styleWarn.value = ''
-  const ok = await ask(
-    '將把 vault _output-styles/ 的 style「覆蓋」到 ~/.claude/output-styles/ 同名副本，\n'
-      + '並在 settings.json 缺 outputStyle 時補預設「天城」（已有值不動）。確定分發？',
-    { title: '分發 output styles', kind: 'warning' }
-  )
-  if (!ok) return
-  styleBusy.value = true
   try {
-    const r = await api.distributeOutputStyles()
+    const ok = await ask(
+      '將把 vault _output-styles/ 的 style「覆蓋」到 ~/.claude/output-styles/ 同名副本，\n'
+        + '並在 settings.json 缺 outputStyle 時補預設「天城」（已有值不動）。\n'
+        + `來源：${source}\n確定分發？`,
+      { title: '分發 output styles', kind: 'warning' }
+    )
+    if (!ok) return
+    const r = await api.distributeOutputStyles(source)
     if (r.distributed.length === 0) {
       styleWarn.value = 'vault _output-styles/ 沒有可分發的 style（README 與 dot-prefixed 不算），未寫入任何檔案。'
       return
@@ -313,10 +306,8 @@ async function distributeStyles() {
     }
   } catch (e: any) {
     styleWarn.value = `分發失敗：${e?.message ?? e}`
-  } finally {
-    styleBusy.value = false
   }
-}
+})
 
 // ── vault git 自管 ────────────────────────────────
 const gitBusy = ref(false)

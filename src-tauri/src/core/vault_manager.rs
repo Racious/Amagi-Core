@@ -41,6 +41,19 @@ pub fn get_vault_config(data_dir: &Path) -> VaultConfig {
     json_store::read_json_or_default(&config_path(data_dir))
 }
 
+/// 讀一次目前設定的 vault 路徑，須與使用者確認時看到的來源逐字相同，否則拒絕。
+/// 覆寫全域檔的操作只用傳回值，不重讀設定、也不使用前端傳入的路徑。
+/// 設定為空或全空白視為未設定：空路徑會被當成工作目錄。
+pub(crate) fn confirmed_vault_path(expected: Option<&str>, data_dir: &Path) -> Result<String, AppError> {
+    let configured = get_vault_config(data_dir).vault_path
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| AppError::InvalidPath("尚未設定 vault 路徑，請先到「設定」指定".into()))?;
+    if expected != Some(configured.as_str()) {
+        return Err(AppError::InvalidPath("知識庫來源與確認時不同，已停止。請核對目前路徑後再試一次".into()));
+    }
+    Ok(configured)
+}
+
 /// 讀本機 vault 設定並驗 project_path 不在 vault 內；未設 vault → 放行。
 /// 「以 project.path 為根寫檔」的 command（bridge、init 等）入口共用此閘
 /// （2026-07-03 事故防守深度；核心比對在 agent_exporter::ensure_project_outside_vault）。
@@ -375,18 +388,27 @@ fn write_global_atomic(target: &Path, content: &str) -> Result<bool, AppError> {
 
 /// 步驟5 主流程：讀 vault 標準檔 → 抽本體 → render 兩目標 → safety → 原子寫入兩全域檔。
 /// 全部 render+safety 在任何寫入前完成（fail-closed）；第二檔寫入失敗嘗試回滾第一檔。
-pub fn deploy_global_doctrine(data_dir: &Path) -> Result<DeployResult, AppError> {
-    let vault_path = get_vault_config(data_dir).vault_path
-        .ok_or_else(|| AppError::InvalidPath("尚未設定 vault 路徑，無法部署全域 doctrine".into()))?;
-    let source_path = Path::new(&vault_path)
-        .join("general").join("_meta").join("global-agent-config.md");
-    let source = std::fs::read_to_string(&source_path).map_err(|e| AppError::InvalidPath(
-        format!("讀不到 vault 全域標準檔 general/_meta/global-agent-config.md（{e}）")))?;
+/// `expected_vault` 為使用者確認時看到的來源，見 `confirmed_vault_path`。
+pub fn deploy_global_doctrine(expected_vault: Option<&str>, data_dir: &Path) -> Result<DeployResult, AppError> {
     let claude_md = fs_utils::global_claude_md_path()
         .ok_or_else(|| AppError::Io("無法取得 ~/.claude/CLAUDE.md 路徑".into()))?;
     let codex_agents = fs_utils::global_codex_agents_md_path()
         .ok_or_else(|| AppError::Io("無法取得 ~/.codex/AGENTS.md 路徑".into()))?;
-    deploy_doctrine_to(&source, &vault_path, &claude_md, &codex_agents)
+    deploy_from_confirmed_vault(expected_vault, data_dir, &claude_md, &codex_agents)
+}
+
+pub(crate) fn deploy_from_confirmed_vault(
+    expected_vault: Option<&str>,
+    data_dir: &Path,
+    claude_md: &Path,
+    codex_agents: &Path,
+) -> Result<DeployResult, AppError> {
+    let vault_path = confirmed_vault_path(expected_vault, data_dir)?;
+    let source_path = Path::new(&vault_path)
+        .join("general").join("_meta").join("global-agent-config.md");
+    let source = std::fs::read_to_string(&source_path).map_err(|e| AppError::InvalidPath(
+        format!("讀不到 vault 全域標準檔 general/_meta/global-agent-config.md（{e}）")))?;
+    deploy_doctrine_to(&source, &vault_path, claude_md, codex_agents)
 }
 
 /// 可測核心：render 兩目標 + safety（皆在任何寫入前）→ 原子寫入；第二檔失敗交易式回滾第一檔。

@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 
 export interface ProjectInfo {
@@ -354,6 +355,20 @@ async function changesLibrary<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** 進行中的全域設定操作：變更 vault、部署 doctrine、分發 output styles */
+export const configTask = ref<'vault' | 'deploy' | 'styles' | null>(null)
+
+/** 執行全域設定操作；設定頁與首次引導共用，換頁也不解除。已有操作進行中則不執行。須在開對話框之前呼叫 */
+export async function runConfigTask(task: 'vault' | 'deploy' | 'styles', run: () => Promise<void>): Promise<void> {
+  if (configTask.value) return
+  configTask.value = task
+  try {
+    await run()
+  } finally {
+    configTask.value = null
+  }
+}
+
 export const api = {
   addProject: (path: string) => changesLibrary(() => invoke<ProjectInfo>('add_project', { path })),
   initProject: (projectId: string) => invoke<InitResult>('init_project', { projectId }),
@@ -429,8 +444,10 @@ export const api = {
   getVaultConfig: () => invoke<VaultConfig>('get_vault_config'),
   getVaultStatus: () => invoke<VaultStatus>('get_vault_status'),
   setVaultPath: (path: string) => changesLibrary(() => invoke<VaultSetResult>('set_vault_path', { path })),
-  deployGlobalDoctrine: () => invoke<DeployResult>('deploy_global_doctrine'),
-  distributeOutputStyles: () => invoke<OutputStyleDistributeResult>('distribute_output_styles'),
+  // expectedVaultPath：使用者確認時看到的來源；與後端目前設定不同即拒絕
+  deployGlobalDoctrine: (expectedVaultPath: string) => invoke<DeployResult>('deploy_global_doctrine', { expectedVaultPath }),
+  distributeOutputStyles: (expectedVaultPath: string) =>
+    invoke<OutputStyleDistributeResult>('distribute_output_styles', { expectedVaultPath }),
   vaultGitStatus: () => invoke<string>('vault_git_status'),
   vaultGitPull: () => changesLibrary(() => invoke<string>('vault_git_pull')),
   vaultGitSync: (message?: string) => changesLibrary(() => invoke<string>('vault_git_sync', { message: message ?? null })),

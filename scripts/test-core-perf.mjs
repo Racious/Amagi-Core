@@ -1,6 +1,6 @@
 /**
  * test-core-perf.mjs
- * 學習、同步預覽、技能庫、記憶庫、引導式執行與灰名單的離線回歸測試：建置正式前端，以模擬的 Tauri IPC 在無頭
+ * 學習、同步預覽、技能庫、記憶庫、引導式執行、灰名單、知識匯入與全域設定的離線回歸測試：建置正式前端，以模擬的 Tauri IPC 在無頭
  * Edge／Chrome 執行，不連網、不讀寫真實專案或知識庫。
  *
  * Usage: node scripts/test-core-perf.mjs          回歸測試
@@ -23,7 +23,7 @@ if (process.argv.includes('--perf')) {
 
 const GROUPS = {
   learn: learnTests, preview: previewTests, sync: syncTargetTests, skill: skillTests,
-  memory: memoryTests, bridge: bridgeTests, greylist: greylistTests,
+  memory: memoryTests, bridge: bridgeTests, greylist: greylistTests, ingest: ingestTests, config: configTests,
 }
 const chosen = process.argv.slice(2)
 const unknown = chosen.filter((name) => !Object.hasOwn(GROUPS, name))
@@ -1358,6 +1358,459 @@ async function greylistTests() {
     await release(LIST, 3, data(B))
     await see('規則-乙')
     assert.doesNotMatch(await text(), /規則-甲/)
+  })
+}
+
+// ── 知識匯入：以送出的完整參數、次數與表單內容驗收 ───────
+async function ingestTests() {
+  const DRAFT = 'ingest_wiki_page'
+  const LIST = 'list_review_items'
+  const projects = [['a', '甲專案'], ['b', '乙專案']].map(([id, name]) => ({ id, name, path: `C:/${id}`, isGitRepo: true, pathExists: true, initialized: true, vaultFolder: `folder-${id}` }))
+  const INPUT = { projectId: 'a', layer: 'folder-a', pageType: 'concept', title: '標題一', content: '內容一' }
+  /** 表單五欄目前的值；下拉依頁面順序為專案、歸層、型別 */
+  const form = () => run(`(() => {
+    const [projectId, layer, pageType] = [...document.querySelectorAll('select')].map((s) => s.value)
+    return { projectId, layer, pageType, title: document.querySelector('input').value, content: document.querySelector('textarea').value }
+  })()`)
+  const type = (selector, value) => run(`{ const e = document.querySelector('${selector}'); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input')) }`)
+  const pick = (index, value) => run(`{ const s = document.querySelectorAll('select')[${index}]; s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change')) }`)
+  const openForm = async () => {
+    await open('/ingest', `window.__handlers.list_projects = () => (${JSON.stringify(projects)})`, `document.querySelectorAll('option').length > 8`)
+    await pick(0, 'a')
+    await type('input', INPUT.title)
+    await type('textarea', INPUT.content)
+    assert.deepEqual(await form(), INPUT)
+  }
+  const send = async () => {
+    await hold(DRAFT)
+    await click('建立草稿')
+    await heldCount(DRAFT, 1)
+  }
+
+  await test('建立草稿成功且未再輸入：清空標題與內容、保留目標，並刷新清單', async () => {
+    await openForm()
+    const listed = await calls(LIST)
+    await reply(LIST, [{ id: 'w', itemType: 'wiki', status: 'pending', category: 'concept', syncTargets: ['folder-a'], title: '清單中的草稿', content: '' }])
+    await send()
+    await release(DRAFT, 0, {})
+    await see('已建立草稿「標題一」')
+    await see('清單中的草稿')
+    assert.deepEqual(await form(), { ...INPUT, title: '', content: '' })
+    assert.deepEqual([await args(DRAFT), await calls(LIST) - listed], [[INPUT], 1])
+  })
+
+  for (const [what, change, expected] of [
+    ['標題', () => type('input', '標題二'), { title: '標題二' }],
+    ['內容', () => type('textarea', '內容二'), { content: '內容二' }],
+    ['專案', () => pick(0, 'b'), { projectId: 'b', layer: 'folder-b' }],
+    ['歸層', () => pick(1, 'shared'), { layer: 'shared' }],
+    ['型別', () => pick(2, 'adr'), { pageType: 'adr' }],
+  ]) {
+    await test(`建立草稿送出後改了${what}：成功與失敗都不清空表單，提示用送出的標題`, async () => {
+      for (const [finish, message] of [[() => release(DRAFT, 0, {}), '已建立草稿「標題一」'], [() => releaseError(DRAFT, 0, '寫入失敗'), '寫入失敗']]) {
+        await openForm()
+        await send()
+        await change()
+        await finish()
+        await see(message)
+        await settle()
+        assert.deepEqual(await form(), { ...INPUT, ...expected })
+        assert.deepEqual(await args(DRAFT), [INPUT])
+        // 保留的輸入可再送出一次，內容為新的
+        await click('建立草稿')
+        await heldCount(DRAFT, 2)
+        assert.deepEqual(await args(DRAFT), [INPUT, { ...INPUT, ...expected }])
+      }
+    })
+  }
+
+  await test('建立草稿失敗保留輸入，可原樣重試', async () => {
+    await openForm()
+    await fail(DRAFT, '寫入失敗')
+    await click('建立草稿')
+    await see('寫入失敗')
+    assert.deepEqual(await form(), INPUT)
+    await reply(DRAFT, {})
+    await click('建立草稿')
+    await see('已建立草稿「標題一」')
+    assert.deepEqual(await args(DRAFT), [INPUT, INPUT])
+  })
+
+  await test('建立草稿連按只送一次', async () => {
+    await openForm()
+    await hold(DRAFT)
+    await clickTwice('建立草稿')
+    await settle()
+    await forceClick('建立中…')
+    assert.deepEqual(await args(DRAFT), [INPUT])
+  })
+
+  // ── 從檔案匯入：選檔視窗以延後回應模擬 ──
+  const IMPORT = 'ingest_wiki_from_file'
+  const OPEN = 'plugin:dialog|open'
+  const PICK = '從檔案匯入…'
+  const FILE = 'C:/files/筆記.md'
+  const TARGET = { projectId: 'a', layer: 'folder-a', pageType: 'concept' }
+  const locked = () => run(`[...document.querySelectorAll('select')].map((s) => s.disabled)`)
+  const openPicker = async () => {
+    await openForm()
+    await reply(IMPORT, { title: '筆記' })
+    await hold(OPEN)
+    await click(PICK)
+    await heldCount(OPEN, 1)
+  }
+  /** 選檔流程已結束，三個目標欄與按鈕恢復可用 */
+  const assertUnlocked = async () => {
+    await until(async () => !(await disabled(PICK)), '匯入按鈕恢復')
+    assert.deepEqual(await locked(), [false, false, false])
+  }
+  /** 選檔重新成功一次，且只匯入到目前表單的目標 */
+  const importsOnce = async (target) => {
+    await reply(OPEN, FILE)
+    await click(PICK)
+    await see('已從檔案建立草稿「筆記」')
+    assert.deepEqual(await args(IMPORT), [{ ...target, filePath: FILE }])
+  }
+
+  await test('從檔案匯入：等待選檔時鎖定目標與按鈕；確認後只匯入一次，參數為開啟時的目標', async () => {
+    await openPicker()
+    assert.deepEqual(await locked(), [true, true, true])
+    assert.deepEqual([await disabled('建立草稿'), await disabled(PICK), await disabled('掃描 sources/clips')], [true, true, true])
+    await release(OPEN, 0, FILE)
+    await see('已從檔案建立草稿「筆記」')
+    await assertUnlocked()
+    assert.deepEqual(await args(IMPORT), [{ ...TARGET, filePath: FILE }])
+    assert.deepEqual(await form(), INPUT, '標題與內容不受匯入影響')
+  })
+
+  await test('從檔案匯入：不指定專案時可匯入 general 與 shared', async () => {
+    for (const layer of ['general', 'shared']) {
+      await openForm()
+      await reply(IMPORT, { title: '筆記' })
+      await pick(0, '')
+      await pick(1, layer)
+      await importsOnce({ projectId: '', layer, pageType: 'concept' })
+    }
+  })
+
+  await test('從檔案匯入：取消或選檔視窗出錯時零匯入，之後可再匯入', async () => {
+    for (const [finish, message] of [[() => release(OPEN, 0, null)], [() => releaseError(OPEN, 0, '選檔失敗'), '選檔失敗']]) {
+      await openPicker()
+      await finish()
+      if (message) await see(message)
+      await assertUnlocked()
+      assert.deepEqual(await args(IMPORT), [])
+      await importsOnce(TARGET)
+    }
+  })
+
+  for (const [what, change, target] of [
+    ['專案', () => pick(0, 'b'), { projectId: 'b', layer: 'folder-b', pageType: 'concept' }],
+    ['歸層', () => pick(1, 'shared'), { ...TARGET, layer: 'shared' }],
+    ['型別', () => pick(2, 'adr'), { ...TARGET, pageType: 'adr' }],
+  ]) {
+    await test(`從檔案匯入：等待選檔時${what}被強制改掉，停止並提示重選`, async () => {
+      await openPicker()
+      await change()
+      await release(OPEN, 0, FILE)
+      await settle()
+      assert.deepEqual(await args(IMPORT), [])
+      await see('請確認目標後重新選擇檔案')
+      await assertUnlocked()
+      await importsOnce(target)
+    })
+  }
+
+  for (const [what, list] of [
+    ['專案被移除', projects.slice(1)],
+    ['專案的知識資料夾改變', [{ ...projects[0], vaultFolder: 'folder-new' }, projects[1]]],
+  ]) {
+    await test(`從檔案匯入：等待選檔時${what}，停止；重選前匯入與建立草稿都送不出`, async () => {
+      await openPicker()
+      await reply('list_projects', list)
+      await release(OPEN, 0, FILE)
+      await settle()
+      assert.deepEqual(await args(IMPORT), [])
+      await see('請確認目標後重新選擇檔案')
+      await assertUnlocked()
+      await click(PICK)
+      await click('建立草稿')
+      await see('請重新選擇專案與歸層')
+      assert.deepEqual([await args(IMPORT), await args(DRAFT), await calls(OPEN)], [[], [], 1])
+      await pick(0, 'b')
+      await importsOnce({ projectId: 'b', layer: 'folder-b', pageType: 'concept' })
+    })
+  }
+
+  await test('從檔案匯入：連按與強制重入只開一次選檔，且與建立草稿互斥', async () => {
+    await openForm()
+    await hold(OPEN)
+    await clickTwice(PICK)
+    await settle()
+    await forceClick(PICK)
+    await forceClick('建立草稿')
+    assert.deepEqual([await calls(OPEN), await args(DRAFT)], [1, []])
+    // 反向：建立草稿途中不可開選檔
+    await openForm()
+    await hold(OPEN)
+    await send()
+    await forceClick(PICK)
+    assert.deepEqual([await calls(OPEN), await args(DRAFT)], [0, [INPUT]])
+  })
+
+  await test('從檔案匯入：後端失敗顯示原因並恢復，可再匯入', async () => {
+    await openPicker()
+    await fail(IMPORT, '讀取檔案失敗')
+    await release(OPEN, 0, FILE)
+    await see('讀取檔案失敗')
+    await assertUnlocked()
+    await reply(IMPORT, { title: '筆記' })
+    await reply(OPEN, FILE)
+    await click(PICK)
+    await see('已從檔案建立草稿「筆記」')
+    assert.deepEqual(await args(IMPORT), Array(2).fill({ ...TARGET, filePath: FILE }))
+  })
+
+  await test('從檔案匯入：等待選檔時離開頁面，確認後零匯入', async () => {
+    await openPicker()
+    await nav('專案管理')
+    await release(OPEN, 0, FILE)
+    await settle()
+    assert.deepEqual(await args(IMPORT), [])
+  })
+}
+
+// ── 全域設定：變更 vault、部署 doctrine、分發 output styles，以對話框、實際來源與次數驗收 ──
+async function configTests() {
+  const OPEN = 'plugin:dialog|open', ASK = 'plugin:dialog|message'
+  const SET = 'set_vault_path', DEPLOY = 'deploy_global_doctrine', STYLES = 'distribute_output_styles'
+  const LABEL = { vault: '選擇 vault 資料夾並套用', deploy: '同步全域 doctrine', styles: '分發 output styles' }
+  const ONBOARD = { choose: '選擇 vault 資料夾', deploy: '部署全域 doctrine' }
+  const A = 'C:/甲庫', B = 'C:/乙庫'
+  const from = (path) => ({ expectedVaultPath: path })
+  /** 目前設定的 vault 存於 __vault；套用時改變，與後端相同 */
+  const setup = (configured) => `window.__vault = ${JSON.stringify(A)}
+    window.__handlers.get_vault_config = () => ({ vaultPath: window.__vault })
+    window.__handlers.get_vault_status = () => ({ configured: ${configured}, isGitRepo: true })
+    window.__handlers.${SET} = ({ path }) => { window.__vault = path; return { vaultPath: path, looksLikeVault: true, pointerAction: 'replaced', backupMade: true, hasDoctrineSource: true } }
+    window.__handlers.${DEPLOY} = () => ({ claudePath: '部署目的地', codexPath: 'x', backupMade: true, warnings: [] })
+    window.__handlers.${STYLES} = () => ({ distributed: ['天城'], missingName: [], settingsAction: 'already_set' })`
+  const openSettings = async (configured = true) => {
+    await open('/settings', setup(configured))
+    await see(`目前路徑：${A}`)
+  }
+  const sent = async () => ({ set: await args(SET), deploy: await args(DEPLOY), styles: await args(STYLES) })
+  const none = { set: [], deploy: [], styles: [] }
+  const asked = async () => (await args(ASK)).map((a) => a.message)
+  const TASKS = [['deploy', DEPLOY, '已部署全域 doctrine'], ['styles', STYLES, '已分發 1 款']]
+
+  const assertIdle = async () => {
+    await until(async () => !(await disabled(LABEL.vault)), '按鈕恢復')
+    assert.deepEqual([await disabled(LABEL.deploy), await disabled(LABEL.styles)], [false, false])
+  }
+  /** 三個入口都停用；略過停用直接觸發也不會多開對話框或多送 */
+  const assertLocked = async () => {
+    const counts = async () => [await calls(OPEN), await calls(ASK), await sent()]
+    const before = await counts()
+    // 進行中的按鈕會換文字，故依位置取設定頁的三個入口（其餘主要按鈕只有檢查更新）
+    const entries = `[...document.querySelectorAll('.card:not(.onboarding-card) button.btn-primary')].filter((b) => !/檢查/.test(b.textContent))`
+    assert.deepEqual(await run(`${entries}.map((b) => b.disabled)`), [true, true, true])
+    await run(`${entries}.forEach((b) => { b.disabled = false; b.click(); b.disabled = true })`)
+    await settle()
+    assert.deepEqual(await counts(), before)
+  }
+
+  for (const [task, cmd, done] of TASKS) {
+    await test(`${LABEL[task]}：確認文字標明來源；連按只問一次、鎖定三個入口，確認後送出該來源一次`, async () => {
+      await openSettings()
+      await hold(ASK)
+      await clickTwice(LABEL[task])
+      await settle()
+      const messages = await asked()
+      assert.equal(messages.length, 1)
+      assert.ok(messages[0].includes(`來源：${A}`), messages[0])
+      await assertLocked()
+      await hold(cmd)
+      await release(ASK, 0, 'Yes')
+      await heldCount(cmd, 1)
+      await assertLocked()
+      await release(cmd, 0, task === 'deploy' ? { claudePath: 'x', codexPath: 'y', backupMade: false, warnings: [] } : { distributed: ['天城'], missingName: [], settingsAction: 'already_set' })
+      await see(done)
+      await assertIdle()
+      assert.deepEqual(await sent(), { ...none, [task]: [from(A)] })
+    })
+
+    await test(`${LABEL[task]}：拒絕或對話框出錯時零寫入，之後可重試`, async () => {
+      for (const [finish, message] of [[() => release(ASK, 0, 'No')], [() => releaseError(ASK, 0, '對話框失敗'), '對話框失敗']]) {
+        await openSettings()
+        await hold(ASK)
+        await click(LABEL[task])
+        await heldCount(ASK, 1)
+        await finish()
+        if (message) await see(message)
+        await assertIdle()
+        assert.deepEqual(await sent(), none)
+        await reply(ASK, 'Yes')
+        await click(LABEL[task])
+        await see(done)
+        assert.deepEqual(await sent(), { ...none, [task]: [from(A)] })
+      }
+    })
+
+    await test(`${LABEL[task]}：確認甲時設定已變成乙，仍以甲送出供後端拒絕；重試時改問並送出乙`, async () => {
+      await openSettings()
+      await hold(ASK)
+      await click(LABEL[task])
+      await heldCount(ASK, 1)
+      await run(`void (window.__vault = ${JSON.stringify(B)})`)
+      await fail(cmd, '知識庫來源已變更')
+      await release(ASK, 0, 'Yes')
+      await see('知識庫來源已變更')
+      await see(`目前路徑：${B}`)
+      await assertIdle()
+      await click(LABEL[task])
+      await heldCount(ASK, 2)
+      assert.ok((await asked())[1].includes(`來源：${B}`))
+      await release(ASK, 1, 'Yes')
+      await until(async () => await calls(cmd) === 2, '第二次送出')
+      assert.deepEqual(await sent(), { ...none, [task]: [from(A), from(B)] })
+    })
+
+    await test(`${LABEL[task]}：確認途中離開再回來仍鎖定，確認後只送一次`, async () => {
+      await openSettings()
+      await hold(ASK)
+      await click(LABEL[task])
+      await heldCount(ASK, 1)
+      await nav('學習')
+      await nav('設定')
+      await see(`目前路徑：${A}`)
+      await assertLocked()
+      await release(ASK, 0, 'Yes')
+      await assertIdle()
+      assert.deepEqual(await sent(), { ...none, [task]: [from(A)] })
+    })
+  }
+
+  await test('變更 vault：選擇、套用、確認與部署全程鎖定；一併部署的確認標明新來源並以新來源送出', async () => {
+    await openSettings()
+    for (const cmd of [OPEN, SET, ASK, DEPLOY]) await hold(cmd)
+    await clickTwice(LABEL.vault)
+    await settle()
+    assert.equal(await calls(OPEN), 1)
+    await assertLocked()
+    await release(OPEN, 0, B)
+    await heldCount(SET, 1)
+    await assertLocked()
+    await run(`void (window.__vault = ${JSON.stringify(B)})`)
+    await release(SET, 0, { vaultPath: B, looksLikeVault: true, pointerAction: 'replaced', backupMade: true, hasDoctrineSource: true })
+    await heldCount(ASK, 1)
+    assert.ok((await asked())[0].includes(`來源：${B}`), (await asked())[0])
+    await assertLocked()
+    await release(ASK, 0, 'Yes')
+    await heldCount(DEPLOY, 1)
+    await assertLocked()
+    await release(DEPLOY, 0, { claudePath: '部署目的地', codexPath: 'x', backupMade: true, warnings: [] })
+    await see('部署目的地')
+    await see('受管區塊')
+    await assertIdle()
+    assert.deepEqual(await sent(), { set: [{ path: B }], deploy: [from(B)], styles: [] })
+  })
+
+  await test('變更 vault：取消或選擇視窗出錯時零寫入，之後可重試', async () => {
+    for (const [finish, message] of [[() => release(OPEN, 0, null)], [() => releaseError(OPEN, 0, '選擇失敗'), '設定失敗：選擇失敗']]) {
+      await openSettings()
+      await hold(OPEN)
+      await click(LABEL.vault)
+      await heldCount(OPEN, 1)
+      await finish()
+      if (message) await see(message)
+      await assertIdle()
+      assert.deepEqual([await sent(), await calls(ASK)], [none, 0])
+      await reply(OPEN, B)
+      await reply(ASK, 'No')
+      await click(LABEL.vault)
+      await see(`目前路徑：${B}`)
+      await assertIdle()
+      assert.deepEqual(await sent(), { ...none, set: [{ path: B }] })
+    }
+  })
+
+  await test('變更 vault 成功後，部署確認出錯或部署失敗：說明 vault 已設定，不誤稱設定失敗', async () => {
+    for (const arrange of [() => fail(ASK, '後續失敗'), async () => { await reply(ASK, 'Yes'); await fail(DEPLOY, '後續失敗') }]) {
+      await openSettings()
+      await reply(OPEN, B)
+      await arrange()
+      await click(LABEL.vault)
+      await see('vault 已設定，但一併部署全域 doctrine 失敗')
+      assert.doesNotMatch(await text(), /設定失敗/)
+      await see(`目前路徑：${B}`)
+      await assertIdle()
+    }
+  })
+
+  await test('變更 vault 途中離開再回來仍鎖定，完成後顯示新路徑並以新來源部署', async () => {
+    await openSettings()
+    await hold(OPEN)
+    await reply(ASK, 'No')
+    await click(LABEL.vault)
+    await heldCount(OPEN, 1)
+    await nav('學習')
+    await nav('設定')
+    await see(`目前路徑：${A}`)
+    await assertLocked()
+    await release(OPEN, 0, B)
+    await see(`目前路徑：${B}`)
+    await assertIdle()
+    await reply(ASK, 'Yes')
+    await click(LABEL.deploy)
+    await see('已部署全域 doctrine')
+    assert.deepEqual(await sent(), { set: [{ path: B }], deploy: [from(B)], styles: [] })
+  })
+
+  await test('首次引導：選擇與部署都與設定頁互斥，連按只送一次，以畫面標明的來源部署', async () => {
+    await openSettings(false)
+    await hold(OPEN)
+    await clickTwice(ONBOARD.choose)
+    await settle()
+    assert.equal(await calls(OPEN), 1)
+    await assertLocked()
+    await release(OPEN, 0, B)
+    await see(`來源：${B}`)
+    await assertIdle()
+    await hold(DEPLOY)
+    await clickTwice(ONBOARD.deploy)
+    await heldCount(DEPLOY, 1)
+    await assertLocked()
+    await releaseError(DEPLOY, 0, '寫入失敗')
+    await see('部署失敗（未寫入）：寫入失敗')
+    await click(ONBOARD.deploy)
+    await heldCount(DEPLOY, 2)
+    await release(DEPLOY, 1, { claudePath: 'x', codexPath: 'y', backupMade: true, warnings: [] })
+    await see('✓ 已部署全域 doctrine')
+    assert.deepEqual(await sent(), { set: [{ path: B }], deploy: [from(B), from(B)], styles: [] })
+  })
+
+  await test('首次引導：設定頁操作途中不可選擇；來源已變更時部署被拒，畫面改標新來源後才可重試', async () => {
+    await openSettings(false)
+    await hold(ASK)
+    await click(LABEL.deploy)
+    await heldCount(ASK, 1)
+    await forceClick(ONBOARD.choose)
+    assert.equal(await calls(OPEN), 0)
+    await release(ASK, 0, 'No')
+    await assertIdle()
+    await reply(OPEN, B)
+    await click(ONBOARD.choose)
+    await see(`來源：${B}`)
+    await run(`void (window.__vault = ${JSON.stringify(A)})`)
+    await fail(DEPLOY, '知識庫來源已變更')
+    await click(ONBOARD.deploy)
+    await see('知識庫來源已變更')
+    await see(`來源：${A}`)
+    await reply(DEPLOY, { claudePath: 'x', codexPath: 'y', backupMade: true, warnings: [] })
+    await click(ONBOARD.deploy)
+    await see('✓ 已部署全域 doctrine')
+    assert.deepEqual((await sent()).deploy, [from(B), from(A)])
   })
 }
 
